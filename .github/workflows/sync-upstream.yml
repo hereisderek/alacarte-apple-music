@@ -2,93 +2,160 @@ name: Sync Upstream
 
 on:
   schedule:
-    - cron: '0 3 * * *' # Daily at 03:00 UTC
+    # Daily at 03:00 UTC
+    - cron: "0 3 * * *"
   workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to sync"
+        required: false
+        default: "main"
 
 permissions:
   contents: write
-  issues: write
+  pull-requests: write
 
 jobs:
   sync:
-    name: Sync with Upstream
     runs-on: ubuntu-latest
+    env:
+      UPSTREAM_REPO: sosjalapeno/alacarte
+      BRANCH: ${{ github.event.inputs.branch || 'main' }}
+      # Optional PAT (contents, pull requests, workflows). Without it the sync keeps this
+      # fork's own .github/workflows untouched instead of failing on a workflow change.
+      SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
     steps:
-      - name: Checkout repository
+      - name: Checkout fork
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ env.BRANCH }}
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
-      - name: Configure Git
+      - name: Configure git
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Add Upstream Remote and Fetch
+      - name: Add upstream remote
         run: |
-          git remote add upstream https://github.com/sosjalapeno/alacarte.git
-          git fetch upstream main
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${BRANCH}"
 
-      - name: Check for Upstream Changes
+      - name: Check if sync is needed
         id: check
         run: |
-          if git merge-base --is-ancestor upstream/main HEAD; then
+          LOCAL_SHA=$(git rev-parse HEAD)
+          UPSTREAM_SHA=$(git rev-parse "upstream/${BRANCH}")
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "${UPSTREAM_SHA}" "${LOCAL_SHA}"; then
             echo "Already up to date with upstream."
-            echo "has_changes=false" >> $GITHUB_OUTPUT
+            echo "needs_sync=false" >> "$GITHUB_OUTPUT"
           else
-            echo "New commits found in upstream."
-            echo "has_changes=true" >> $GITHUB_OUTPUT
+            echo "needs_sync=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Merge Upstream Changes
-        if: steps.check.outputs.has_changes == 'true'
+      - name: Close stale sync PRs (already in sync)
+        if: steps.check.outputs.needs_sync == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Any open conflict PR whose upstream SHA is already merged into this branch is stale.
+          gh pr list --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("sync/upstream-")) | "\(.number)\t\(.headRefName)"' \
+          | while IFS=$'\t' read -r NUM HEADREF; do
+              SHA="${HEADREF##*-}"
+              if git merge-base --is-ancestor "${SHA}" HEAD 2>/dev/null; then
+                echo "Closing stale sync PR #${NUM} (upstream ${SHA} already merged into ${BRANCH})."
+                gh pr comment "${NUM}" --body "Auto-closed: these upstream changes are already merged into \`${BRANCH}\`."
+                gh pr close "${NUM}"
+              else
+                echo "Keeping PR #${NUM} (upstream ${SHA} not yet merged)."
+              fi
+            done
+
+      - name: Merge upstream
+        if: steps.check.outputs.needs_sync == 'true'
         id: merge
         run: |
-          echo "Merging upstream/main into main..."
-          if git merge upstream/main -m "chore(upstream): sync with upstream sosjalapeno/alacarte"; then
-            echo "merge_success=true" >> $GITHUB_OUTPUT
-          else
-            echo "Merge conflict detected."
-            CONFLICTS=$(git diff --name-only --diff-filter=U)
-            echo "conflicts<<EOF" >> $GITHUB_OUTPUT
-            echo "$CONFLICTS" >> $GITHUB_OUTPUT
-            echo "EOF" >> $GITHUB_OUTPUT
-            echo "merge_success=false" >> $GITHUB_OUTPUT
-            git merge --abort || true
-            exit 1
+          set +e
+          git merge --no-ff --no-commit "upstream/${BRANCH}"
+          set -e
+
+          # GITHUB_TOKEN cannot push commits that change .github/workflows, and this
+          # fork keeps its own workflows anyway: never take upstream's versions.
+          if [ -z "${SYNC_TOKEN}" ]; then
+            git reset -q HEAD -- .github/workflows
+            git checkout -q -- .github/workflows
+            git clean -fdq -- .github/workflows
           fi
 
-      - name: Push Changes
-        if: steps.check.outputs.has_changes == 'true' && steps.merge.outputs.merge_success == 'true'
-        run: |
-          git push origin main
+          if [ -n "$(git ls-files -u)" ]; then
+            echo "Merge has conflicts; a conflict PR will be opened."
+            echo "result=conflict" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-      - name: Report Merge Conflict
-        if: failure() && steps.check.outputs.has_changes == 'true' && steps.merge.outputs.merge_success != 'true'
+          git commit -q -m "chore(upstream): sync with upstream ${UPSTREAM_REPO}@${BRANCH}"
+          echo "result=merged" >> "$GITHUB_OUTPUT"
+
+      - name: Push merge to ${{ env.BRANCH }}
+        if: steps.merge.outputs.result == 'merged'
+        run: |
+          git push origin "${BRANCH}"
+
+      - name: Push conflict PR branch
+        if: steps.merge.outputs.result == 'conflict'
+        id: conflict
+        run: |
+          PR_BRANCH="sync/upstream-${BRANCH}-${{ steps.check.outputs.upstream_sha }}"
+          PR_BRANCH="${PR_BRANCH:0:60}"
+          echo "pr_branch=${PR_BRANCH}" >> "$GITHUB_OUTPUT"
+
+          # The merge is still in progress: committing now records a two-parent merge
+          # commit whose tree keeps the conflict markers for a human to resolve.
+          git branch -f "${PR_BRANCH}" HEAD
+          git symbolic-ref HEAD "refs/heads/${PR_BRANCH}"
+          git add -A
+          git commit -q -m "chore: sync with upstream ${UPSTREAM_REPO}@${BRANCH} (conflicts)"
+          git push --force origin "${PR_BRANCH}"
+
+      - name: Open / update conflict PR
+        if: steps.merge.outputs.result == 'conflict'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          PR_BRANCH="${{ steps.conflict.outputs.pr_branch }}"
+          TITLE="chore: sync with upstream (conflicts need resolution)"
           BODY=$(cat <<EOF
-          Automated upstream synchronization with \`sosjalapeno/alacarte:main\` encountered merge conflicts.
+          Automated sync from [\`${UPSTREAM_REPO}@${BRANCH}\`](https://github.com/${UPSTREAM_REPO}/tree/${BRANCH}).
 
-          ### Conflicting Files:
+          Merging upstream into \`${BRANCH}\` produced **conflicts** that need to be resolved manually.
+          Files with conflict markers:
+
           \`\`\`
-          ${CONFLICTS:-Unable to list}
+          $(git grep -l '^<<<<<<< ' || echo "(none found)")
           \`\`\`
 
-          ### How to resolve locally:
-          \`\`\`bash
-          git remote add upstream https://github.com/sosjalapeno/alacarte.git # if not already added
-          git fetch upstream main
-          git merge upstream/main
-          # Open the conflicting files and resolve conflict markers
-          git commit
-          git push origin main
-          \`\`\`
+          The commit on this branch is a real merge commit (two parents) whose tree still contains conflict markers. To resolve:
+
+          1. \`git fetch origin ${PR_BRANCH} && git checkout ${PR_BRANCH}\`
+          2. Edit each file listed above (\`git grep -n '<<<<<<<'\`).
+          3. \`git add\` the resolved files and \`git commit --amend --no-edit\`
+          4. \`git push --force-with-lease\`
+          5. Merge this PR.
+
+          Upstream SHA: \`${{ steps.check.outputs.upstream_sha }}\`
           EOF
           )
-          gh issue create \
-            --title "Upstream Sync Conflict Detected" \
-            --body "$BODY"
+
+          EXISTING=$(gh pr list --head "${PR_BRANCH}" --base "${BRANCH}" --state open --json number --jq '.[0].number' || true)
+          if [ -n "${EXISTING}" ]; then
+            gh pr edit "${EXISTING}" --title "${TITLE}" --body "${BODY}"
+          else
+            gh pr create --base "${BRANCH}" --head "${PR_BRANCH}" --title "${TITLE}" --body "${BODY}"
+          fi
