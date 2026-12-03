@@ -21,7 +21,7 @@ alacarte is a browser-based tool that downloads lossless audio from Apple Music,
 
 Settings → Library maintenance fixes artist credits, lyrics and tags for tracks that are already in your library.
 
-By default output lands in `/music/<Artist>/<Album>/01. Track.flac` (or `/music/<Artist>/Singles/` for songs with no album). Settings → Library output can set another `artist/album/file` scheme, such as `$artist/$album ($year)/$track. $title`, and can name the artist folder after the first album artist. Changing the scheme or the primary-artist option asks before moving albums that are already on disk. A later download of one of those albums still fills its current folder. Playlist downloads are merged into that same artist/album library and also emit `/music/Playlists/<Playlist>.m3u8` with relative paths so Jellyfin/Navidrome can import playlist order.
+By default output lands in `/music/<Artist>/<Album>/01. Track.flac` (or `/music/<Artist>/Singles/` for songs with no album). Settings → Library output can set another `artist/album/file` scheme, such as `$artist/$album ($year)/$track. $title`, and can use the first album artist for both the artist folder and the `ALBUMARTIST` tag (while keeping all album artists in `ALBUMARTISTS`). Changing the scheme or the primary-artist option asks before updating albums that are already on disk. A later download of one of those albums still fills its current folder. Playlist downloads are merged into that same artist/album library and also emit `/music/Playlists/<Playlist>.m3u8` with relative paths so Jellyfin/Navidrome can import playlist order.
 
 ---
 
@@ -135,6 +135,8 @@ The "original" name is what Apple shows in your storefront's own language, so th
 - Stale job staging folders older than 24 hours are pruned on app boot and every 6 hours afterwards.
 - If your host's `/tmp` is tmpfs (RAM-backed), large downloads can exhaust memory. Either bind-mount a disk path to `/tmp/alacarte-staging` in your compose override, or toggle "Store temp staging inside music library" on.
 - If you intentionally point staging inside your music library, configure your scanner to ignore hidden directories.
+
+**File ownership** Downloads are owned by root unless you set `PUID` and `PGID` in `.env` (e.g. the output of `id -u` and `id -g`). The web container then runs as that user, the wrapper stays root and only shares its token with it. The music folder must be writable by that user, so albums downloaded before need a one-time `sudo chown -R <uid>:<gid>` of your music folder. `UMASK=002` keeps new files group writable. On rootless Podman leave both unset: root in the container is already your own user.
 
 **Sharing a network with Jellyfin/Plex/etc.** By default alacarte creates its own `alacarte-net` Docker network. If you'd rather attach to an existing network (e.g. the one your media server already uses), set `DOCKER_NETWORK=<name>` and `DOCKER_NETWORK_EXTERNAL=true` in `.env`.
 
