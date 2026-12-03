@@ -347,6 +347,15 @@ Wrapper response type 4 is a generic StoreServices failure, not a credential dia
 
 **Navidrome Integration** ALACarte includes built-in support for triggering Subsonic API scans in Navidrome. Once you configure your Navidrome credentials in the Settings panel, ALACarte will instantly instruct your server to quick-scan the library the exact moment a download completes. No more waiting for hourly cron jobs!
 
+## Upstream sync
+
+`.github/workflows/sync-upstream.yml` merges `sosjalapeno/alacarte@main` into `main` daily (03:00 UTC, or run it by hand from the Actions tab).
+
+- Clean merge: pushed straight to `main` as a merge commit (never a fast-forward, so upstream stays an ancestor).
+- Conflict: nothing is pushed to `main`. The job opens or updates a PR from `sync/upstream-main-<sha>` whose tree still holds the conflict markers; check it out, resolve, `git commit --amend --no-edit`, `git push --force-with-lease`, merge. The job stays green. (Issues are disabled on this fork, so it never opens one.)
+- This fork's `.github/workflows` is never overwritten by upstream's unless a `SYNC_TOKEN` secret (PAT with contents, pull requests and workflows) is set, because the default `GITHUB_TOKEN` is not allowed to push workflow changes.
+- Stale `sync/upstream-*` PRs are closed automatically once their upstream commit is merged by hand.
+
 ## Troubleshooting
 
 | Problem | Likely cause | Fix |
