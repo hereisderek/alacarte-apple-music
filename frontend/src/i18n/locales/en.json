@@ -12,6 +12,7 @@
     "queueDownload": "Queue download"
   },
   "nav": {
+    "back": "Back",
     "home": "Home",
     "browse": "Browse",
     "search": "Search",
@@ -531,7 +532,8 @@
     "abortConfirmTitle_other": "Abort {{count}} active downloads?",
     "abortConfirmBody": "This cancels every queued and running download. Completed history is kept.",
     "cancel": "Cancel",
-    "aborting": "Aborting…"
+    "aborting": "Aborting…",
+    "backfillWaiting": "{{count}} more playlist tracks join the queue as it empties."
   },
   "library": {
     "loadFailed": "Failed to load library",
@@ -580,7 +582,28 @@
     "deleteSongBody": "This removes the song file and its lyrics sidecar from your library.",
     "deletePlaylistTitle": "Delete playlist \"{{name}}\"?",
     "deletePlaylistBody": "This removes the .m3u8 file and any audio folder under Playlists/{{name}}/ via the library API.",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "lossyTracks_one": "{{count}} track is in a lossy format.",
+    "lossyTracks_other": "{{count}} tracks are in a lossy format.",
+    "upgrade": "Upgrade…",
+    "upgradeTitle": "Upgrade to lossless",
+    "upgradeBody": "Selected files will be replaced with {{format}} versions.",
+    "upgradeable_zero": "None of them can be upgraded.",
+    "upgradeable_one": "{{count}} of them can be upgraded.",
+    "upgradeable_other": "{{count}} of them can be upgraded.",
+    "upgradeUnchecked_one": "{{count}} track has not been checked yet.",
+    "upgradeUnchecked_other": "{{count}} tracks have not been checked yet.",
+    "upgradeCheck_one": "Check {{count}} track",
+    "upgradeCheck_other": "Check {{count}} tracks",
+    "upgradeCheckAgain": "Check again",
+    "upgradeChecking": "Checking {{done}} of {{total}}",
+    "upgradeCheckStop": "Stop",
+    "upgradePart": "{{part}} of {{count}} tracks",
+    "upgradeCheckFailed": "Could not start the check",
+    "upgradeStart_one": "Upgrade {{count}} track",
+    "upgradeStart_other": "Upgrade {{count}} tracks",
+    "upgradeQueued": "Queued",
+    "upgradeFailed": "Could not queue the upgrades"
   },
   "queue": {
     "activeCount": "Active ({{count}})",
@@ -589,7 +612,14 @@
     "noCompletedDownloads": "No completed downloads yet.",
     "pause": "Pause queue",
     "resume": "Resume queue",
-    "pausedNotice": "Queue paused. The current download finishes, nothing new starts until you resume."
+    "pausedNotice": "Queue paused. The current download finishes, nothing new starts until you resume.",
+    "interrupted": {
+      "wrapper": "Queue paused: the download service stopped working",
+      "apple": "Queue paused: Apple Music can't be reached"
+    },
+    "failedCount": "{{count}} failed",
+    "waitingCount": "{{count}} waiting, in order",
+    "retryFailed": "Retry failed & resume"
   },
   "cloudLibrary": {
     "albumsLower": "albums",
@@ -678,8 +708,6 @@
     "notOnAppleMusic": "{{count}} not on Apple Music",
     "syncedAt": "Synced {{time}}",
     "waitingFirstSync": "Waiting for first sync",
-    "tracksDownloading_one": "{{count}} track downloading…",
-    "tracksDownloading_other": "{{count}} tracks downloading…",
     "syncNow": "Sync now",
     "unfollow": "Unfollow",
     "complete": "Complete",
@@ -692,7 +720,30 @@
     "relativeSecondsAgo": "{{count}}s ago",
     "relativeMinutesAgo": "{{count}}m ago",
     "relativeHoursAgo": "{{count}}h ago",
-    "relativeDaysAgo": "{{count}}d ago"
+    "relativeDaysAgo": "{{count}}d ago",
+    "viewCards": "Cards",
+    "viewList": "List",
+    "missingOnly": "Missing only",
+    "nothingMissing": "No playlist is missing any tracks.",
+    "selectAll": "Select all {{count}}",
+    "selectedCount": "{{count}} selected",
+    "selectPlaylist": "Select {{name}}",
+    "inQueue": "{{count}} in queue",
+    "bulkCounting": "Counting missing tracks…",
+    "bulkDownloadTitle_one": "Download {{count}} missing track?",
+    "bulkDownloadTitle_other": "Download {{count}} missing tracks?",
+    "bulkDownloadBody_one": "From {{count}} playlist. Tracks added to it later keep downloading on their own.",
+    "bulkDownloadBody_other": "From {{count}} playlists. A track on several of them is downloaded once, and tracks added later keep downloading on their own.",
+    "bulkAlreadyQueued_one": "{{count}} more is already in the queue.",
+    "bulkAlreadyQueued_other": "{{count}} more are already in the queue.",
+    "bulkNotSynced_one": "{{count}} playlist has not synced fully yet, so some of its tracks are not counted.",
+    "bulkNotSynced_other": "{{count}} playlists have not synced fully yet, so some of their tracks are not counted.",
+    "futureOnly": "Future additions only",
+    "futureOnlyTitle_one": "Only download future additions to {{count}} playlist?",
+    "futureOnlyTitle_other": "Only download future additions to {{count}} playlists?",
+    "futureOnlyBody": "Tracks on them now are left as they are, and missing ones still waiting for the queue are dropped. Downloads already in the queue finish.",
+    "futureOnlyDone_one": "{{count}} playlist now downloads future additions only.",
+    "futureOnlyDone_other": "{{count}} playlists now download future additions only."
   },
   "search": {
     "searchFailed": "Search failed",
