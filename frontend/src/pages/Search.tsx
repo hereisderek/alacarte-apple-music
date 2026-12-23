@@ -21,10 +21,11 @@ import { ResolvedMediaLink } from '../components/ResolvedMediaLink'
 import { StaggeredList, StaggeredItem } from '../components/StaggeredList'
 import { useDownloadQualityPrompt } from '../hooks/useDownloadQualityPrompt'
 import { useLibraryPresence } from '../hooks/useLibraryPresence'
-import { useQueue } from '../hooks/useQueue'
+import { useSongJob } from '../hooks/useQueue'
 import { useTouchMode } from '../hooks/useTouchMode'
 import { stripYear } from '../lib/format'
 import { cx } from '../lib/cx'
+import { getViewCache, setViewCache } from '../lib/viewCache'
 
 type Results = {
   albums: Album[]
@@ -37,7 +38,9 @@ const EMPTY: Results = { albums: [], artists: [], songs: [], playlists: [] }
 
 type Category = 'albums' | 'artists' | 'songs' | 'playlists'
 const ALL_CATS: Category[] = ['albums', 'artists', 'songs', 'playlists']
-const resultCache = new Map<string, Results>()
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000
+
+const getCachedSearch = (term: string) => getViewCache<Results>(`search:${term}`, SEARCH_CACHE_TTL_MS)
 
 function parseCats(param: string | null): Category[] {
   if (!param) return ALL_CATS
@@ -69,7 +72,7 @@ export function SearchPage() {
       { replace: true },
     )
   const [results, setResults] = useState<Results>(
-    () => resultCache.get(urlQ.trim()) ?? EMPTY,
+    () => getCachedSearch(urlQ.trim()) ?? EMPTY,
   )
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -84,8 +87,13 @@ export function SearchPage() {
       setError(null)
       return
     }
-    const cached = resultCache.get(trimmed)
-    if (cached) setResults(cached)
+    const cached = getCachedSearch(trimmed)
+    if (cached) {
+      setResults(cached)
+      setError(null)
+      setLoading(false)
+      return
+    }
 
     const ctl = new AbortController()
     const timer = setTimeout(async () => {
@@ -104,14 +112,14 @@ export function SearchPage() {
           songs: r.songs,
           playlists: r.playlists ?? [],
         }
-        resultCache.set(trimmed, next)
+        setViewCache(`search:${trimmed}`, next)
         setResults(next)
       } catch (err: any) {
         if (!ctl.signal.aborted) setError(err?.message || t('search.searchFailed'))
       } finally {
         if (!ctl.signal.aborted) setLoading(false)
       }
-    }, cached ? 0 : 300)
+    }, 300)
     return () => {
       ctl.abort()
       clearTimeout(timer)
@@ -233,7 +241,7 @@ export function SearchPage() {
 
           {catSet.has('songs') && (
             <Section title={t('search.songs')} empty={results.songs.length === 0}>
-              <StaggeredList className="rows [--row-text:60px]">
+              <StaggeredList className="rows">
                 {results.songs
                   .slice(0, cats.length === 1 ? 50 : 10)
                   .map((s) => (
@@ -303,7 +311,6 @@ function Section({ title, children, empty }: { title: string; empty?: boolean; c
 
 function SongRow({ song }: { song: Song }) {
   const { t } = useTranslation()
-  const { jobs } = useQueue()
   const { chooseDownloadQuality, qualityPrompt } = useDownloadQualityPrompt()
   const {
     ready,
@@ -313,14 +320,7 @@ function SongRow({ song }: { song: Song }) {
     verifyAlbumPresence,
   } = useLibraryPresence()
   const touchMode = useTouchMode()
-  const matching = useMemo(() => {
-    if (!song.id) return null
-    const active = jobs.find(
-      (j) => j.kind === 'song' && j.songId === song.id && (j.status === 'queued' || j.status === 'running'),
-    )
-    if (active) return active
-    return jobs.find((j) => j.kind === 'song' && j.songId === song.id) || null
-  }, [jobs, song.id])
+  const matching = useSongJob(song.id || '', true)
 
   const canDownload = Boolean(song.albumId)
   const albumLookup = song.albumName

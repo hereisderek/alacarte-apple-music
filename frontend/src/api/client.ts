@@ -1,4 +1,5 @@
 import type { Appearance, SeasonSetting } from '../lib/seasons'
+import { clearViewCache } from '../lib/viewCache'
 
 export type Album = {
   id: string
@@ -136,7 +137,7 @@ export type AlbumDetail = Album & {
 
 export type Job = {
   id: string
-  kind: 'album' | 'song' | 'playlist'
+  kind: 'album' | 'song' | 'playlist' | 'upgrade'
   status: 'queued' | 'running' | 'done' | 'failed'
   progress: number
   albumId: string
@@ -160,17 +161,11 @@ export type Job = {
   stats?: { total?: number; done?: number; failed?: number; converted?: number }
   queueSeq?: number
   unavailable?: boolean
+  partial?: boolean
 }
 
 export type QualityPreference = 'flac' | 'alac' | 'atmos' | 'aac'
 export type QualityGroup = 'lossless' | 'atmos' | 'aac'
-
-export type BulkDownloadResult = {
-  requested: number
-  queued: number
-  skippedExisting: number
-  errors: Array<{ albumId: string; code: string | null; error: string }>
-}
 
 export type ImportFileCounts = {
   links: number
@@ -301,10 +296,27 @@ export type FollowedPlaylist = {
   fullyDownloaded: boolean
 }
 
+// Missing playlist tracks waiting for room in the download queue.
+export type PlaylistBackfill = {
+  waiting: number
+  playlists: Record<string, number>
+}
+
+export type BackfillPreview = {
+  tracks: number
+  alreadyQueued: number
+  notSynced: number
+}
+
+export type QueueState = {
+  paused: boolean
+  // Set while the queue is paused because a service failed.
+  interruption: { service: 'wrapper' | 'apple'; error: string; at: number; failed: number } | null
+}
+
 export type PlaylistFollowResult = {
   playlist: FollowedPlaylist | null
   queued: number
-  failed: Array<{ trackId?: string; trackName?: string; error: string }>
   existed?: boolean
 }
 
@@ -315,6 +327,7 @@ export type LibrarySingle = {
   songName: string
   relPath: string
   hasLyrics: boolean
+  format?: AudioFormat | null
   addedAt?: number
 }
 
@@ -322,6 +335,30 @@ export type SearchOptions = {
   types?: string
   limit?: number
   offset?: number
+}
+
+export type AudioFormat = 'flac' | 'alac' | 'aac' | 'atmos' | 'mp3' | 'opus' | 'ogg'
+
+// Lossy files of one album folder, or one loose single.
+export type LibraryUpgrade = {
+  id: string
+  kind: 'album' | 'single'
+  name: string
+  artistName: string
+  formats: AudioFormat[]
+  trackCount: number
+  // Tracks Apple Music has in lossless, and tracks it was not asked about yet.
+  upgradeable: number
+  unchecked: number
+  queued: boolean
+}
+
+export type UpgradeCheck = {
+  running: boolean
+  checked: number
+  total: number
+  failed: number
+  waitingUntil: number | null
 }
 
 export type LibraryAlbum = {
@@ -335,6 +372,7 @@ export type LibraryAlbum = {
   trackCount: number
   lyricsCount: number
   hasLyrics: boolean
+  formats?: AudioFormat[]
   addedAt?: number
 }
 
@@ -347,6 +385,20 @@ export type LibraryPlaylist = {
   libraryPlaylistId: string | null
   trackCount: number
   addedAt?: number
+}
+
+export type LibraryResponse = {
+  albums: LibraryAlbum[]
+  singles: LibrarySingle[]
+  playlists: LibraryPlaylist[]
+  albumKeys?: string[]
+  songKeys?: string[]
+  playlistIds?: string[]
+  isrcs?: string[]
+  upcs?: string[]
+  albumVariants?: Record<string, QualityGroup[]>
+  albumVersionGroups?: Record<string, QualityGroup[]>
+  totals: { albums: number; singles: number; playlists?: number }
 }
 
 export type CloudLibraryAlbum = {
@@ -621,6 +673,9 @@ async function http<T>(
       typeof body?.code === 'string' ? body.code : null,
     )
   }
+  // Storefront, language, rating filter and the Apple account decide what the
+  // kept pages show.
+  if (opts.method && path.startsWith('/api/settings')) clearViewCache()
   return body as T
 }
 
@@ -789,8 +844,7 @@ export const api = {
   ) =>
     http<{
       artist: FollowedArtist | null
-      queued: Job[]
-      failed?: Array<{ albumId: string; albumTitle?: string; error: string }>
+      queued: number
     }>(
       `/api/following/${encodeURIComponent(id)}`,
       {
@@ -870,6 +924,21 @@ export const api = {
       `/api/playlist-following/${encodeURIComponent(id)}/download-missing`,
       { method: 'POST', body: JSON.stringify({ quality }) },
     ),
+  previewPlaylistBackfill: (ids: string[]) =>
+    http<BackfillPreview>('/api/playlist-following/backfill/preview', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  startPlaylistBackfill: (ids: string[], quality?: QualityPreference) =>
+    http<BackfillPreview>('/api/playlist-following/backfill', {
+      method: 'POST',
+      body: JSON.stringify({ ids, quality }),
+    }),
+  keepFutureAdditionsOnly: (ids: string[]) =>
+    http<{ playlists: number }>('/api/playlist-following/future-only', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   importFiles: () =>
     http<{ files: ImportedFile[] }>('/api/imports'),
   importFilesAdd: (
@@ -887,25 +956,63 @@ export const api = {
     ),
   importFilesRemove: (id: string) =>
     http<{ ok: boolean }>(`/api/imports/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  queue: () => http<{ jobs: Job[]; paused: boolean }>('/api/queue'),
+  queue: () => http<QueueState & { jobs: Job[]; backfill: PlaylistBackfill }>('/api/queue'),
   reorderQueue: (ids: string[]) =>
     http<{ order: string[] }>('/api/queue/order', { method: 'PUT', body: JSON.stringify({ ids }) }),
-  pauseQueue: () => http<{ paused: boolean }>('/api/queue/pause', { method: 'POST' }),
-  resumeQueue: () => http<{ paused: boolean }>('/api/queue/resume', { method: 'POST' }),
-  library: () =>
-    http<{
-      albums: LibraryAlbum[]
-      singles: LibrarySingle[]
-      playlists: LibraryPlaylist[]
-      albumKeys?: string[]
-      songKeys?: string[]
-      playlistIds?: string[]
-      isrcs?: string[]
-      upcs?: string[]
-      albumVariants?: Record<string, QualityGroup[]>
-      albumVersionGroups?: Record<string, QualityGroup[]>
-      totals: { albums: number; singles: number; playlists?: number }
-    }>('/api/library'),
+  pauseQueue: () => http<QueueState>('/api/queue/pause', { method: 'POST' }),
+  resumeQueue: () => http<QueueState>('/api/queue/resume', { method: 'POST' }),
+  retryFailedAndResume: () =>
+    http<QueueState & { retried: number }>('/api/queue/retry-failed', { method: 'POST' }),
+  library: (refresh = false) =>
+    http<LibraryResponse>(refresh ? '/api/library?refresh=1' : '/api/library'),
+  libraryConditional: async (
+    etag: string | null,
+    refresh = false,
+  ): Promise<
+    | { notModified: true; etag: string | null }
+    | { notModified: false; etag: string | null; data: LibraryResponse }
+  > => {
+    const url = refresh ? '/api/library?refresh=1' : '/api/library'
+    const headers: Record<string, string> = {}
+    if (etag && !refresh) headers['If-None-Match'] = etag
+    const res = await fetch(url, { credentials: 'include', headers })
+    if (res.status === 304) {
+      return { notModified: true, etag: res.headers.get('etag') || etag }
+    }
+    const text = await res.text()
+    let body: any = null
+    try {
+      body = text ? JSON.parse(text) : null
+    } catch {
+      body = { raw: text }
+    }
+    if (!res.ok) {
+      if (res.status === 401) {
+        const needsSetup = Boolean(body?.needsSetup)
+        if (onUnauthorized) onUnauthorized({ needsSetup })
+        throw new HttpError(401, body?.error || 'unauthorized', needsSetup)
+      }
+      throw new HttpError(res.status, body?.error || `HTTP ${res.status}`)
+    }
+    return {
+      notModified: false,
+      etag: res.headers.get('etag'),
+      data: body as LibraryResponse,
+    }
+  },
+  libraryUpgrades: () =>
+    http<{ groups: LibraryUpgrade[]; check: UpgradeCheck; quality: 'flac' | 'alac' }>('/api/library/upgrades'),
+  startUpgradeCheck: (again: boolean) =>
+    http<UpgradeCheck>('/api/library/upgrades/check', {
+      method: 'POST',
+      body: JSON.stringify({ again }),
+    }),
+  stopUpgradeCheck: () => http<UpgradeCheck>('/api/library/upgrades/check/stop', { method: 'POST' }),
+  startLibraryUpgrades: (ids: string[]) =>
+    http<{ queued: number }>('/api/library/upgrades', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   libraryPresence: (payload: {
     albums?: Array<{ id: string; artistName: string; albumName: string; upc?: string | null }>
     songs?: Array<{ id: string; artistName: string; songName: string; isrc?: string | null }>
@@ -955,10 +1062,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ albumId, quality }),
     }),
-  enqueueBulk: (albumIds: string[], quality?: QualityPreference) =>
-    http<BulkDownloadResult>('/api/download/bulk', {
+  // The queue shows these details until it gets to the album.
+  enqueueBulk: (albums: Album[], quality?: QualityPreference) =>
+    http<{ queued: number }>('/api/download/bulk', {
       method: 'POST',
-      body: JSON.stringify({ albumIds, quality }),
+      body: JSON.stringify({
+        albums: albums.map(({ id, name, artistName, artistId, artworkTemplate, trackCount }) => ({
+          id, name, artistName, artistId, artworkTemplate, trackCount,
+        })),
+        quality,
+      }),
     }),
   enqueueSong: (songId: string, albumId?: string | null, storefront?: string, quality?: QualityPreference) =>
     http<{ job: Job }>('/api/download/song', {
@@ -985,17 +1098,17 @@ export const api = {
     }),
   cloudLibraryHealth: () =>
     http<CloudLibraryHealth>('/api/cloud-library/health'),
-  cloudLibraryAlbums: (offset = 0, limit = 100) =>
+  cloudLibraryAlbums: (offset = 0, limit = 100, refresh = false) =>
     http<CloudLibraryPage<CloudLibraryAlbum>>(
-      `/api/cloud-library/albums?offset=${offset}&limit=${limit}`,
+      `/api/cloud-library/albums?offset=${offset}&limit=${limit}${refresh ? '&refresh=1' : ''}`,
     ),
-  cloudLibraryPlaylists: (offset = 0, limit = 100) =>
+  cloudLibraryPlaylists: (offset = 0, limit = 100, refresh = false) =>
     http<CloudLibraryPage<CloudLibraryPlaylist>>(
-      `/api/cloud-library/playlists?offset=${offset}&limit=${limit}`,
+      `/api/cloud-library/playlists?offset=${offset}&limit=${limit}${refresh ? '&refresh=1' : ''}`,
     ),
-  cloudLibrarySongs: (offset = 0, limit = 100) =>
+  cloudLibrarySongs: (offset = 0, limit = 100, refresh = false) =>
     http<CloudLibraryPage<CloudLibrarySong>>(
-      `/api/cloud-library/songs?offset=${offset}&limit=${limit}`,
+      `/api/cloud-library/songs?offset=${offset}&limit=${limit}${refresh ? '&refresh=1' : ''}`,
     ),
   cloudLibraryDownloadAll: (kind: CloudLibraryKind, quality?: QualityPreference) =>
     http<CloudDownloadAllResult>('/api/cloud-library/download-all', {

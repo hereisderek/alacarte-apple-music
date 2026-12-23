@@ -12,6 +12,7 @@ import {
   getAlbumsByUpc,
   getPlaylist,
   getSong,
+  resolveSongTrack,
   getSongsByIsrc,
   iterateCatalogPlaylistTracks,
   normalizeAlbum,
@@ -19,9 +20,20 @@ import {
   formatReleaseDate,
   isReleasedTrack,
 } from './appleApi.mjs'
+import { peekCachedAlbum, peekCachedPlaylist } from './catalogCache.mjs'
 import { getLibraryPlaylistDetail } from './appleLibraryApi.mjs'
+import { withAppleRetry } from './appleWait.mjs'
 import { triggerNavidromeScan } from './navidromeApi.mjs'
 import { creditImportedFiles } from './artistCredits.mjs'
+import {
+  assertFullLength,
+  assertLosslessDownload,
+  findUpgradeSource,
+  refreshVersionMarker,
+  replaceLibraryFile,
+  upgradeGroups,
+} from './libraryUpgrade.mjs'
+import { rememberUpgradeCheck } from './upgradeCheck.mjs'
 import { probeMp4Box, writeAmdpConfig, spawnAmdp, stripAnsi } from './amdpRunner.mjs'
 import { groupOf } from './qualityGroups.mjs'
 import {
@@ -43,16 +55,18 @@ import {
   sanitizeSegment,
   writeVersionMarker,
 } from './folderLayout.mjs'
-import { findExistingReleaseDir, findSongPathInLibrary, getAlbumTrackPresence, getAlbumVersionGroups, hasSongInLibrary, invalidateLibraryCache, isPlaylistInLibrary, noteImportedTrack, scanLibraryOnce, songNameFromFilename, stripTrailingYear } from './libraryIndex.mjs'
+import { findExistingReleaseDir, findSongPathInLibrary, getAlbumTrackPresence, getAlbumVersionGroups, hasSongInLibrary, invalidateLibraryCache, isPlaylistInLibrary, noteImportedTrack, scanLibraryForImport, scanLibraryOnce, songNameFromFilename, stripTrailingYear } from './libraryIndex.mjs'
 import { inferFilePattern, isLegacyFileStem, parsePathTemplate, primaryFolderArtist, renderFileStem, renderSegment } from './pathTemplate.mjs'
 import { writePlaylistM3U } from './playlistExport.mjs'
 import { getDb, getMeta, setMeta } from './db.mjs'
 import { amdpNameCharLimit, normalizeForMatchKey, restoreTruncatedName } from './libraryMatchKey.mjs'
-import { normalizeIsrc, normalizeUpc, readAudioMetaTags, readTrackTags, writeAlbumArtistTag, writeAudioIdentityTags } from './audioTags.mjs'
+import { findRecording } from './recordingMatch.mjs'
+import { normalizeIsrc, normalizeUpc, readAudioMetaTags, readTrackTags, writeAlbumArtistTag, writeAudioIdentityTags, writeFlacComments } from './audioTags.mjs'
+import { failedServiceOf, isWrapperFailure } from './serviceErrors.mjs'
 import { probeWrapperPorts } from './wrapperHealth.mjs'
 import { resolveMetadataName } from './metadataLanguage.mjs'
 import { getOriginalAlbumMeta, getOriginalPlaylistMeta } from './originalMetadataCache.mjs'
-import { wakeWrapper } from './wrapperLogin.mjs'
+import { restartWrapper, wakeWrapper } from './wrapperLogin.mjs'
 
 const MUSIC_ROOT = process.env.AMDL_MUSIC_PATH || '/music'
 const STAGING_ROOT_OUTSIDE = '/tmp/alacarte-staging'
@@ -97,9 +111,17 @@ const state = {
   active: new Set(),
   running: new Map(), // id -> abortController
   paused: false,
+  // Set while the queue is paused because a service failed:
+  // { service, error, jobIds, at }
+  interruption: null,
+  // Jobs that failed on the same service since the last finished download.
+  outage: { service: null, jobIds: [], probing: false },
 }
 
 const QUEUE_PAUSED_KEY = 'queue_paused'
+const QUEUE_INTERRUPTION_KEY = 'queue_interruption'
+// Different jobs that have to fail on the same service before the queue pauses.
+const SERVICE_FAILURE_LIMIT = 3
 
 // Queued jobs run in queueSeq order (creation time until reordered), which
 // is also the seq persisted for restarts.
@@ -112,7 +134,17 @@ function queueSeq(job) {
 const holds = new Set()
 
 export function getQueueState() {
-  return { paused: state.paused, held: holds.size > 0 }
+  const { interruption } = state
+  return {
+    paused: state.paused,
+    held: holds.size > 0,
+    interruption: interruption && {
+      service: interruption.service,
+      error: interruption.error,
+      at: interruption.at,
+      failed: retryableJobs(interruption.jobIds).length,
+    },
+  }
 }
 
 export function holdQueue(reason) {
@@ -135,17 +167,92 @@ export function isQueueIdle() {
   return state.active.size === 0 && importingJobs.size === 0
 }
 
-// Pausing only stops new jobs from starting; the running one finishes.
-export function setQueuePaused(paused) {
-  state.paused = Boolean(paused)
+function persistPause() {
   try {
     setMeta(QUEUE_PAUSED_KEY, state.paused ? '1' : '0')
+    setMeta(QUEUE_INTERRUPTION_KEY, JSON.stringify(state.interruption))
   } catch (err) {
     console.error('queue pause persist failed:', err.message)
   }
+}
+
+// Pausing only stops new jobs from starting; the running one finishes.
+export function setQueuePaused(paused) {
+  state.paused = Boolean(paused)
+  if (!state.paused && state.interruption) {
+    // The service may still be down, so the first job to fail on it pauses the
+    // queue again. Jobs that were not retried stay on the list for next time.
+    const { service, jobIds } = state.interruption
+    state.outage = { service, jobIds: [...jobIds], probing: true }
+    state.interruption = null
+  }
+  persistPause()
   emitEvent('queue.state', getQueueState())
   if (!state.paused) setImmediate(tickQueue)
   return getQueueState()
+}
+
+// Every job fails the same way while the wrapper or Apple is down, so a few in
+// a row pause the queue and the jobs behind them stay queued. Failures about
+// one song neither count nor reset the count.
+function noteJobOutcome(job) {
+  if (job.status === 'done') {
+    state.outage = { service: null, jobIds: [], probing: false }
+    return
+  }
+  if (!job.failedService) return
+  const { outage } = state
+  if (!outage.probing && outage.service !== job.failedService) outage.jobIds = []
+  outage.service = job.failedService
+  outage.jobIds.push(job.id)
+  if (!outage.probing && outage.jobIds.length < SERVICE_FAILURE_LIMIT) return
+  state.paused = true
+  state.interruption = {
+    service: outage.service,
+    error: job.error,
+    jobIds: [...new Set(outage.jobIds)],
+    at: Date.now(),
+  }
+  persistPause()
+  console.error(`[queue] paused, ${outage.service} keeps failing: ${job.error}`)
+  emitEvent('queue.state', getQueueState())
+}
+
+function retryableJobs(ids) {
+  return ids
+    .map((id) => state.jobs.get(id))
+    .filter((j) => j?.status === 'failed' && !j.cancelled && !activeTwin(j))
+    .sort((a, b) => queueSeq(a) - queueSeq(b))
+}
+
+// The same download, queued again by hand after `job` failed.
+function activeTwin(job) {
+  const what = (j) => [j.kind, j.upgradeOf || j.songId || j.playlistId || j.libraryPlaylistId || j.albumId, groupOf(j.quality)].join()
+  return [...state.jobs.values()].some(
+    (j) => j !== job && (j.status === 'queued' || j.status === 'running') && what(j) === what(job),
+  )
+}
+
+// Puts the downloads that failed in the outage back in front of the queue, as
+// the same jobs, and starts it again.
+export function retryFailedAndResume() {
+  const retry = retryableJobs(state.interruption?.jobIds || [])
+  for (const job of retry) {
+    const { failedTracks, reused, ...stats } = job.stats || {}
+    job.lastTrackError = null
+    updateJob(job.id, {
+      status: 'queued',
+      progress: 0,
+      message: 'Queued',
+      error: null,
+      failedService: null,
+      currentTrack: null,
+      stats: { ...stats, done: 0, failed: 0 },
+    })
+  }
+  state.queue = [...retry.map((j) => j.id), ...state.queue]
+  if (state.interruption) state.interruption.jobIds = []
+  return { ...setQueuePaused(false), retried: retry.length }
 }
 
 // Puts the listed queued jobs first, in the given order; queued jobs that
@@ -246,6 +353,10 @@ function releaseIsrcs(job) {
 }
 
 async function preflightMusicTarget(settings, job) {
+  if (job.kind === 'upgrade') {
+    await assertWritableTarget(path.dirname(path.join(MUSIC_ROOT, job.upgradeFiles[0])))
+    return
+  }
   if (job.kind === 'playlist' || !job.artist) {
     await assertWritableTarget(MUSIC_ROOT)
     return
@@ -438,6 +549,10 @@ export function listJobs() {
   return all
 }
 
+export function listPublicJobs() {
+  return listJobs().map(jobPublic)
+}
+
 export function getJob(id) {
   return state.jobs.get(id) || null
 }
@@ -538,7 +653,8 @@ function persistJob(job, force = false) {
     if (force && (job.status === 'done' || job.status === 'failed')) {
       db.prepare(
         `DELETE FROM queue_jobs WHERE id IN (
-           SELECT id FROM queue_jobs ORDER BY seq DESC LIMIT -1 OFFSET ?
+           SELECT id FROM queue_jobs WHERE status IN ('done', 'failed')
+           ORDER BY updated_at DESC LIMIT -1 OFFSET ?
          )`,
       ).run(PERSIST_JOB_CAP)
     }
@@ -585,6 +701,9 @@ function jobPublic(j) {
     progress: j.progress,
     albumId: j.albumId,
     songId: j.songId || null,
+    requestedSongId: j.requestedSongId || null,
+    isrc: j.isrc || null,
+    file: j.file || null,
     followedPlaylistId: j.followedPlaylistId || null,
     playlistId: j.playlistId || null,
     libraryPlaylistId: j.libraryPlaylistId || null,
@@ -603,6 +722,8 @@ function jobPublic(j) {
     quality: j.quality,
     variant: j.variant || null,
     unavailable: Boolean(j.unavailable),
+    // Finished, but some tracks are missing.
+    partial: j.status === 'done' && (j.stats?.failedTracks || 0) > 0,
     queueSeq: queueSeq(j),
   }
 }
@@ -754,36 +875,114 @@ export async function enqueueAlbum(opts) {
   return coalesceEnqueue(`album:${opts?.albumId}:${group}`, () => createAlbumJob(opts))
 }
 
+function activeAlbumJobs(albumId) {
+  return [...state.jobs.values()].filter(
+    (j) => j.kind === 'album' && j.albumId === albumId && (j.status === 'queued' || j.status === 'running'),
+  )
+}
+
+function addJob(job) {
+  state.jobs.set(job.id, job)
+  state.queue.push(job.id)
+  persistJob(job, true)
+  emitEvent('job.created', jobPublic(job))
+  setImmediate(tickQueue)
+  return jobPublic(job)
+}
+
+function newAlbumJob({ albumId, storefront, quality, settings }) {
+  return {
+    id: crypto.randomUUID(),
+    kind: 'album',
+    status: 'queued',
+    progress: 0,
+    albumId,
+    storefront: storefront || settings.storefront || 'us',
+    quality: normalizeQuality(quality, settings.quality),
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    currentTrack: null,
+    message: 'Queued',
+    error: null,
+    finalDir: null,
+  }
+}
+
+// Queues many albums at once, without asking Apple about any of them. Each
+// job shows what the caller knows about the album ({ id, name, artistName,
+// artworkTemplate, trackCount }) and is looked up when its turn comes.
+export async function queueAlbums(albums, { storefront, quality, artistId } = {}) {
+  const settings = await readSettings()
+  const jobs = []
+  for (const album of albums) {
+    const job = newAlbumJob({ albumId: String(album.id), storefront, quality, settings })
+    if (activeAlbumJobs(job.albumId).some((j) => groupOf(j.quality) === groupOf(job.quality))) continue
+    jobs.push(
+      addJob({
+        ...job,
+        needsLookup: true,
+        albumTitle: album.name || 'Unknown album',
+        artist: album.artistName || 'Unknown artist',
+        artistId: artistId || album.artistId || null,
+        artworkUrl: artworkUrl(album.artworkTemplate, 600),
+        stats: { total: Number(album.trackCount) || 0, done: 0, failed: 0 },
+      }),
+    )
+  }
+  return jobs
+}
+
+async function lookUpQueuedAlbum(job, settings) {
+  updateJob(job.id, { message: 'Looking up the album' })
+  const raw = await appleRetry(job)(() =>
+    getAlbum({ storefront: job.storefront, id: job.albumId, language: settings.language }),
+  )
+  throwIfCancelled(job)
+  const meta = normalizeAlbum(raw?.data?.[0])
+  if (!meta) throw new Error('album not found on Apple Music')
+  const details = await albumJobDetails({
+    settings, meta, albumId: job.albumId, storefront: job.storefront, quality: job.quality,
+  })
+  updateJob(job.id, { ...details, artistId: job.artistId || details.artistId, needsLookup: false })
+}
+
 async function createAlbumJob({ albumId, storefront, quality, expectedArtistId }) {
   const settings = await readSettings()
-  const requestedQuality = normalizeQuality(quality, settings.quality)
-  const requestedGroup = groupOf(requestedQuality)
+  const requestedGroup = groupOf(normalizeQuality(quality, settings.quality))
+  const sameVersion = () => activeAlbumJobs(albumId).find((j) => groupOf(j.quality) === requestedGroup)
+  const existing = sameVersion()
+  if (existing) return jobPublic(existing)
+  const otherVersionActive = activeAlbumJobs(albumId).length > 0
 
-  let activeDifferentGroupJob = false
-  for (const j of state.jobs.values()) {
-    if (
-      j.kind === 'album' &&
-      j.albumId === albumId &&
-      (j.status === 'queued' || j.status === 'running')
-    ) {
-      if (groupOf(j.quality) === requestedGroup) return jobPublic(j)
-      activeDifferentGroupJob = true
-    }
-  }
-
-  const id = crypto.randomUUID()
   let meta = null
   try {
-    const raw = await getAlbum({
+    const lookup = {
       storefront: storefront || settings.storefront,
       id: albumId,
       language: settings.language,
-    })
+    }
+    const raw = peekCachedAlbum(lookup) || (await getAlbum(lookup))
     meta = normalizeAlbum(raw?.data?.[0])
   } catch (err) {
     console.error('album metadata lookup failed', err.message)
   }
+  const details = await albumJobDetails({
+    settings, meta, albumId, storefront, quality, otherVersionActive,
+  })
+  // queueAlbums may have added it in the meantime.
+  const added = sameVersion()
+  if (added) return jobPublic(added)
+  return addJob({
+    ...newAlbumJob({ albumId, storefront, quality, settings }),
+    ...details,
+    artistId: expectedArtistId || details.artistId,
+  })
+}
 
+// What an album job takes from the catalog and the library: names, tags and
+// the tracks to download. Throws when there is nothing to download.
+async function albumJobDetails({ settings, meta, albumId, storefront, quality, otherVersionActive = false }) {
+  const requestedGroup = groupOf(normalizeQuality(quality, settings.quality))
   const naming = await resolveAlbumNaming({
     settings,
     storefront: storefront || settings.storefront,
@@ -814,7 +1013,7 @@ async function createAlbumJob({ albumId, storefront, quality, expectedArtistId }
           .map((t) => ({ id: t.id, name: t.name, isrc: t.isrc, trackNumber: t.trackNumber, discNumber: t.discNumber }))
       }
     } else if (
-      (existingGroups.size > 0 || activeDifferentGroupJob) &&
+      (existingGroups.size > 0 || otherVersionActive) &&
       (presence.complete || presence.present > 0)
     ) {
       variant = requestedGroup
@@ -830,12 +1029,7 @@ async function createAlbumJob({ albumId, storefront, quality, expectedArtistId }
     missingTracks = wanted.map((t) => ({ id: t.id, name: t.name, isrc: t.isrc, trackNumber: t.trackNumber, discNumber: t.discNumber }))
   }
 
-  const job = {
-    id,
-    kind: 'album',
-    status: 'queued',
-    progress: 0,
-    albumId,
+  return {
     albumTitle: naming.albumTitle || 'Unknown album',
     albumName: meta?.name || null,
     artist: naming.artist || 'Unknown artist',
@@ -847,22 +1041,9 @@ async function createAlbumJob({ albumId, storefront, quality, expectedArtistId }
     originalAlbumTitle: naming.originalAlbumTitle,
     originalArtist: naming.originalArtist,
     trackNameOverrides: naming.trackNameOverrides,
-    artistId: expectedArtistId || meta?.artistId || null,
+    artistId: meta?.artistId || null,
     year: meta?.year || null,
-    artworkUrl: meta?.artworkTemplate
-      ? meta.artworkTemplate
-          .replace('{w}', '600')
-          .replace('{h}', '600')
-          .replace('{f}', 'jpg')
-      : null,
-    storefront: storefront || settings.storefront || 'us',
-    quality: normalizeQuality(quality, settings.quality),
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-    currentTrack: null,
-    message: 'Queued',
-    error: null,
-    finalDir: null,
+    artworkUrl: artworkUrl(meta?.artworkTemplate, 600),
     missingTracks,
     variant,
     upc: meta?.upc || null,
@@ -871,12 +1052,6 @@ async function createAlbumJob({ albumId, storefront, quality, expectedArtistId }
       .map((t) => ({ name: t.name || '', trackNumber: t.trackNumber || null, discNumber: t.discNumber || null, isrc: t.isrc })),
     stats: { total: missingTracks?.length || meta?.trackCount || 0, done: 0, failed: 0 },
   }
-  state.jobs.set(id, job)
-  state.queue.push(id)
-  persistJob(job, true)
-  emitEvent('job.created', jobPublic(job))
-  setImmediate(tickQueue)
-  return jobPublic(job)
 }
 
 export async function enqueuePlaylist(opts) {
@@ -911,11 +1086,12 @@ async function createPlaylistJob({ playlistId, storefront, quality }) {
 
   let meta = null
   try {
-    const raw = await getPlaylist({
+    const lookup = {
       storefront: storefront || settings.storefront,
       id: playlistId,
       language: settings.language,
-    })
+    }
+    const raw = peekCachedPlaylist(lookup) || (await getPlaylist(lookup))
     meta = normalizePlaylist(raw?.data?.[0])
   } catch (err) {
     console.error('playlist metadata lookup failed', err.message)
@@ -1094,13 +1270,7 @@ async function enqueueLibraryPlaylist({ libraryId, storefront, quality }) {
   return jobPublic(job)
 }
 
-export async function enqueueSong(opts) {
-  if (!opts?.songId) throw new Error('songId required')
-  return coalesceEnqueue(`song:${opts.songId}`, () => createSongJob(opts))
-}
-
-async function createSongJob({ songId, albumId, storefront, quality, followedPlaylistId }) {
-
+function activeSongJob(songId) {
   for (const j of state.jobs.values()) {
     if (
       j.kind === 'song' &&
@@ -1110,49 +1280,41 @@ async function createSongJob({ songId, albumId, storefront, quality, followedPla
       return jobPublic(j)
     }
   }
+}
 
+export async function enqueueSong(opts) {
+  if (!opts?.songId) throw new Error('songId required')
+  const existing = activeSongJob(String(opts.songId))
+  if (existing) return existing
+  return coalesceEnqueue(`song:${opts.songId}`, () => createSongJob(opts))
+}
+
+async function createSongJob({ songId: requestedId, albumId, storefront, quality, followedPlaylistId }) {
   const id = crypto.randomUUID()
   const settings = await readSettings()
   const sf = storefront || settings.storefront
-  let resolvedAlbumId = albumId || null
-  if (!resolvedAlbumId) {
-    try {
-      const raw = await getSong({ storefront: sf, id: songId, language: settings.language })
-      const songData = raw?.data?.[0]
-      const albumRel = songData?.relationships?.albums?.data?.[0]?.id
-      if (albumRel) resolvedAlbumId = String(albumRel)
-    } catch (err) {
-      console.error('song catalog lookup failed', err.message)
-    }
-    if (!resolvedAlbumId) {
-      throw new Error('Could not resolve parent album for song')
-    }
-  }
+  const { album, track: trackMeta } = await resolveSongTrack({
+    storefront: sf, songId: requestedId, albumId, language: settings.language,
+  })
+  const resolvedAlbumId = String(album.id)
+  const songId = String(trackMeta.id)
+  const meta = normalizeAlbum(album)
+  if (!isReleasedTrack(trackMeta)) throw notReleasedError(meta.releaseDate)
 
-  let meta = null
-  let trackMeta = null
-  try {
-    const raw = await getAlbum({
-      storefront: sf,
-      id: resolvedAlbumId,
-      language: settings.language,
+  const trackName = trackMeta.attributes.name
+  const trackIsrc = trackMeta.attributes.isrc || null
+
+  if (followedPlaylistId) {
+    // Decided like the playlist decides that the track is missing; the album
+    // artist's own check would take any "Various Artists" song of that title.
+    const { file } = findRecording(await scanLibraryOnce(), {
+      name: trackName,
+      artistName: trackMeta.attributes.artistName || meta?.artistName,
+      isrc: trackIsrc,
     })
-    meta = normalizeAlbum(raw?.data?.[0])
-    const tracks = raw?.data?.[0]?.relationships?.tracks?.data || []
-    trackMeta = tracks.find((t) => t.id === songId) || null
-  } catch (err) {
-    console.error('song metadata lookup failed', err.message)
-  }
-
-  if (trackMeta && !isReleasedTrack(trackMeta)) throw notReleasedError(meta?.releaseDate)
-
-  const trackName = trackMeta?.attributes?.name || 'Unknown track'
-  const trackIsrc = trackMeta?.attributes?.isrc || null
-
-  if (
+    if (file) throw Object.assign(alreadyInLibraryError('Already in library'), { file: file.rel })
+  } else if (
     meta?.artistName &&
-    trackName &&
-    trackName !== 'Unknown track' &&
     (await hasSongInLibrary(meta.artistName, trackName, null, trackIsrc))
   ) {
     throw alreadyInLibraryError('Already in library')
@@ -1173,6 +1335,7 @@ async function createSongJob({ songId, albumId, storefront, quality, followedPla
     progress: 0,
     albumId: resolvedAlbumId,
     songId,
+    requestedSongId: String(requestedId),
     followedPlaylistId: followedPlaylistId || null,
     albumTitle: trackOverride?.resolvedName || trackName,
     resolvedAlbumTitle: naming.albumTitle,
@@ -1206,12 +1369,64 @@ async function createSongJob({ songId, albumId, storefront, quality, followedPla
     upc: meta?.upc || null,
     stats: { total: 1, done: 0, failed: 0 },
   }
+  // Different library IDs can resolve to the same album track.
+  const existing = activeSongJob(songId)
+  if (existing) return existing
   state.jobs.set(id, job)
   state.queue.push(id)
   persistJob(job, true)
   emitEvent('job.created', jobPublic(job))
   setImmediate(tickQueue)
   return jobPublic(job)
+}
+
+export function activeUpgradeIds() {
+  return new Set(
+    [...state.jobs.values()]
+      .filter((j) => j.kind === 'upgrade' && (j.status === 'queued' || j.status === 'running'))
+      .map((j) => j.upgradeOf),
+  )
+}
+
+// Upgrades always end in a lossless format, whatever new downloads use.
+export function upgradeQuality(settings) {
+  return settings.quality === 'alac' ? 'alac' : 'flac'
+}
+
+// One job per album folder or loose single, by the ids of upgradeGroups. The
+// files are looked up on Apple Music when the job runs.
+export async function enqueueUpgrades(ids, groups = null) {
+  const settings = await readSettings()
+  groups ||= upgradeGroups(await scanLibraryOnce())
+  const wanted = new Set(ids)
+  const active = activeUpgradeIds()
+  const jobs = []
+  for (const group of groups) {
+    if (!wanted.has(group.id) || active.has(group.id)) continue
+    const job = {
+      id: crypto.randomUUID(),
+      kind: 'upgrade',
+      status: 'queued',
+      progress: 0,
+      albumId: null,
+      albumTitle: group.name || 'Unknown album',
+      artist: group.artistName || 'Unknown artist',
+      upgradeOf: group.id,
+      upgradeFiles: group.files,
+      artworkUrl: null,
+      storefront: settings.storefront || 'us',
+      quality: upgradeQuality(settings),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      currentTrack: null,
+      message: 'Queued',
+      error: null,
+      finalDir: null,
+      stats: { total: group.files.length, done: 0, failed: 0 },
+    }
+    jobs.push(addJob(job))
+  }
+  return jobs
 }
 
 export async function cancelJob(id) {
@@ -1276,6 +1491,7 @@ export async function initQueue() {
   }
   try {
     state.paused = getMeta(QUEUE_PAUSED_KEY) === '1'
+    state.interruption = state.paused ? JSON.parse(getMeta(QUEUE_INTERRUPTION_KEY)) : null
   } catch {}
   restorePersistedJobs()
   setImmediate(tickQueue)
@@ -1368,27 +1584,34 @@ async function stampPrimaryAlbumArtistInDir(dir, opts) {
 
 async function stampAlbumIdentityTags(dir, upc, tracks, { originalAlbum, originalArtist } = {}) {
   try {
-    const entries = await fsp.readdir(dir)
-    for (const name of entries) {
-      if (!/\.flac$/i.test(name)) continue
-      const track = matchTrackForFile(name, tracks)
-      const isrc = track?.isrc || null
-      const extra = {}
-      // track.originalName is only present when tracks === job.trackNameOverrides
-      // (naming mode 'original-if-accepted'/'dual'); plain job.trackIsrcs
-      // entries don't carry it, so this is a no-op in 'display' mode.
-      if (track?.originalName && track.originalName !== track.name) {
-        extra.ORIGINAL_TITLE = track.originalName
-      }
-      if (originalAlbum) extra.ORIGINAL_ALBUM = originalAlbum
-      if (originalArtist) extra.ORIGINAL_ARTIST = originalArtist
-      if (!isrc && !upc && Object.keys(extra).length === 0) continue
-      await writeAudioIdentityTags(path.join(dir, name), {
-        isrc,
-        upc,
-        extra: Object.keys(extra).length ? extra : undefined,
-      })
-    }
+    const flacs = (await fsp.readdir(dir)).filter((name) => /\.flac$/i.test(name))
+    let next = 0
+    await Promise.all(
+      Array.from({ length: Math.min(8, flacs.length) }, async () => {
+        while (true) {
+          const idx = next++
+          if (idx >= flacs.length) return
+          const name = flacs[idx]
+          const track = matchTrackForFile(name, tracks)
+          const isrc = track?.isrc || null
+          const extra = {}
+          // track.originalName is only present when tracks === job.trackNameOverrides
+          // (naming mode 'original-if-accepted'/'dual'); plain job.trackIsrcs
+          // entries don't carry it, so this is a no-op in 'display' mode.
+          if (track?.originalName && track.originalName !== track.name) {
+            extra.ORIGINAL_TITLE = track.originalName
+          }
+          if (originalAlbum) extra.ORIGINAL_ALBUM = originalAlbum
+          if (originalArtist) extra.ORIGINAL_ARTIST = originalArtist
+          if (!isrc && !upc && Object.keys(extra).length === 0) continue
+          await writeAudioIdentityTags(path.join(dir, name), {
+            isrc,
+            upc,
+            extra: Object.keys(extra).length ? extra : undefined,
+          })
+        }
+      }),
+    )
   } catch (err) {
     console.error('identity tag stamping failed:', err.message)
   }
@@ -1633,6 +1856,7 @@ async function tickQueue() {
     state.active.add(id)
     runInLane('batch', () => runJob(job)).finally(() => {
       state.active.delete(id)
+      noteJobOutcome(job)
       setImmediate(tickQueue)
     })
   }
@@ -1666,6 +1890,7 @@ async function runJob(job) {
       throw e
     }
     const settings = await readSettings()
+    if (job.needsLookup) await lookUpQueuedAlbum(job, settings)
     const stagingRoot = resolveStagingRoot(settings)
     await ensureDir(stagingRoot)
     jobStaging = path.join(stagingRoot, job.id)
@@ -1695,6 +1920,11 @@ async function runJob(job) {
       stagingFactor: quality === 'flac' ? 2 : 1,
     })
     throwIfCancelled(job)
+
+    if (job.kind === 'upgrade') {
+      await runUpgrade({ job, jobStaging, settings, creds, quality, progressState })
+      return
+    }
 
     if (
       job.kind === 'album' &&
@@ -1808,6 +2038,7 @@ async function runJob(job) {
       combined = `${downloadResult.stdout}\n${downloadResult.stderr}`
     }
     const partial = assertAmdpResult(downloadResult, combined)
+    if (partial) job.stats.failedTracks = partial.failed
     const partialSuffix = failedTracksSuffix(partial?.failed, partial?.reason)
     await syncTtmlLyricsInDir(jobStaging, { writeLrc: settings.lyricsFormat === 'both' })
 
@@ -1877,6 +2108,7 @@ async function runJob(job) {
         currentTrack: null,
       })
 
+      invalidateLibraryCache()
       updateJob(job.id, {
         status: 'done',
         progress: 100,
@@ -1908,20 +2140,21 @@ async function runJob(job) {
       await convertStagingToFlac(job, albumPath, progressState)
     }
 
-    if (!isSong && !isPlaylist) {
-      const tagTracks = job.trackNameOverrides?.length ? job.trackNameOverrides : job.trackIsrcs
-      await stampAlbumIdentityTags(albumPath, job.upc, tagTracks, {
-        originalAlbum: job.originalAlbumTitle,
-        originalArtist: job.originalArtist,
-      })
-    }
-
     if (!isSong) {
       progressState.finalizeProgress = Math.max(progressState.finalizeProgress, 0.35)
       applyProgress(job, progressState, {
         message: 'Extracting cover art',
         currentTrack: null,
       })
+      // One after the other: stamping moves the cover inside the file ffmpeg
+      // would be reading it from.
+      if (!isPlaylist) {
+        const tagTracks = job.trackNameOverrides?.length ? job.trackNameOverrides : job.trackIsrcs
+        await stampAlbumIdentityTags(albumPath, job.upc, tagTracks, {
+          originalAlbum: job.originalAlbumTitle,
+          originalArtist: job.originalArtist,
+        })
+      }
       await extractFolderArt(albumPath, { size: 1000 }).catch(() => null)
     }
 
@@ -1936,6 +2169,7 @@ async function runJob(job) {
     beginLibraryImport(job)
 
     let finalDir
+    let creditTargets = null
     let usePrimaryTag = Boolean(settings.primaryAlbumArtist)
     if (isSong) {
       // Songs import into the parent album folder, same layout as an album.
@@ -1982,6 +2216,8 @@ async function runJob(job) {
         await moveLyricsSidecars(srcAudioPath, destAudioPath)
         destAudioPaths.push(destAudioPath)
       }
+      job.file = path.relative(MUSIC_ROOT, destAudioPaths[0]).split(path.sep).join('/')
+      creditTargets = destAudioPaths
       await copyFolderArtIfAny(albumPath, finalDir)
       const songExtra = {}
       if (job.originalTrackTitle) songExtra.ORIGINAL_TITLE = job.originalTrackTitle
@@ -2062,24 +2298,26 @@ async function runJob(job) {
       currentTrack: null,
     })
 
+    invalidateLibraryCache()
     updateJob(job.id, {
       status: 'done',
       progress: 100,
       message: isSong ? 'Imported track' : `Imported ${audioCount} tracks${partialSuffix}`,
       finalDir,
     })
-    invalidateLibraryCache()
     await appendHistory(job)
-    await creditImportedFiles([finalDir], { primaryAlbumArtist: usePrimaryTag })
+    await creditImportedFiles(creditTargets || [finalDir], { primaryAlbumArtist: usePrimaryTag })
     triggerNavidromeScan().catch(console.error)
   } catch (err) {
-    if (err.name === 'AbortError') {
+    if (err.name === 'AbortError' || job.cancelled) {
       updateJob(job.id, {
         status: 'failed',
         error: 'Cancelled',
         message: 'Cancelled',
         cancelled: true,
       })
+    } else if (err.code === 'ALREADY_IN_LIBRARY') {
+      updateJob(job.id, { status: 'done', progress: 100, message: err.message })
     } else if (err.code === 'NOT_RELEASED' || err.code === 'NOT_AVAILABLE') {
       // Nothing went wrong on our side; shown muted rather than as an error.
       updateJob(job.id, {
@@ -2097,6 +2335,7 @@ async function runJob(job) {
         error,
         message: `Failed: ${error}`,
         cancelled: false,
+        failedService: failedServiceOf(err),
       })
     }
     await appendHistory(job).catch(() => {})
@@ -2212,6 +2451,10 @@ const WRAPPER_WAKE_TIMEOUT_MS = 20_000
 // playback lease); start it now, since this download needs it.
 async function wakeAndWaitForWrapper(job) {
   await wakeWrapper()
+  return waitForWrapper(job)
+}
+
+async function waitForWrapper(job) {
   const deadline = Date.now() + WRAPPER_WAKE_TIMEOUT_MS
   let health = await probeWrapperPorts()
   while (!health.ok && Date.now() < deadline) {
@@ -2220,6 +2463,35 @@ async function wakeAndWaitForWrapper(job) {
     health = await probeWrapperPorts()
   }
   return health
+}
+
+// The wrapper keeps running and its ports stay open when its FairPlay session
+// goes bad (Apple error -42786), but from then on it drops every decrypt
+// connection until the process is replaced. #60
+const WRAPPER_RESTART_COOLDOWN_MS = Math.max(
+  0,
+  Number(process.env.AMDL_WRAPPER_RESTART_COOLDOWN_MS || 10 * 60_000),
+)
+let lastWrapperRestartAt = 0
+
+// Restarts the wrapper at most once per cooldown, so a track Apple will never
+// decrypt does not restart it over and over. True when it is worth retrying.
+async function recoverWrapper(job) {
+  if (Date.now() - lastWrapperRestartAt < WRAPPER_RESTART_COOLDOWN_MS) return false
+  lastWrapperRestartAt = Date.now()
+  console.error(`[job ${job.id}] the wrapper stopped decrypting, restarting it`)
+  updateJob(job.id, { message: 'Restarting the wrapper' })
+  if (!(await restartWrapper())) return false
+  return (await waitForWrapper(job)).ok
+}
+
+// amdp skips files that already exist when it runs again. It tags a track last,
+// so audio without a title is a cut-off download and has to go first.
+async function removeUnfinishedAudio(dir) {
+  for (const { path: file } of await collectAudioFiles(dir)) {
+    const { title } = await readAudioMetaTags(file)
+    if (!title) await fsp.rm(file, { force: true })
+  }
 }
 
 async function runPartialAlbumFill({
@@ -2402,16 +2674,137 @@ async function runPartialAlbumFill({
     currentTrack: null,
   })
 
+  invalidateLibraryCache()
   updateJob(job.id, {
     status: 'done',
     progress: 100,
     message: `Filled ${trackAlbumPaths.length} missing track${trackAlbumPaths.length === 1 ? '' : 's'}${failedTracksSuffix(job.stats.failedTracks, job.lastTrackError)}`,
     finalDir,
   })
-  invalidateLibraryCache()
   await appendHistory(job)
   await creditImportedFiles([finalDir], { primaryAlbumArtist: usePrimaryTag })
   triggerNavidromeScan().catch(console.error)
+}
+
+// Runs an Apple call for a job, waiting while Apple is rate limiting.
+function appleRetry(job) {
+  return (fn) =>
+    withAppleRetry(fn, {
+      shouldStop: () => job.cancelled,
+      onWait: (until) => {
+        if (until && !job.cancelled) updateJob(job.id, { message: 'Waiting for Apple to accept requests again' })
+      },
+    })
+}
+
+// Downloads the lossless version of each file and puts it in its place. A
+// track that fails keeps the file it has.
+async function runUpgrade({ job, jobStaging, settings, creds, quality, progressState }) {
+  // After a restart the files that were already replaced are gone.
+  const files = []
+  for (const rel of job.upgradeFiles) {
+    const file = path.join(MUSIC_ROOT, rel)
+    if (await fsp.stat(file).catch(() => null)) files.push(file)
+  }
+  if (files.length === 0) throw new Error('these files are no longer in the library')
+
+  const total = files.length
+  const label = quality === 'flac' ? 'FLAC' : 'ALAC'
+  progressState.downloadTotal = total
+  progressState.lockDownloadTotal = true
+  if (progressState.convertEnabled) progressState.convertTotal = total
+  job.stats.total = total
+  const upgraded = []
+  let usePrimaryTag = false
+  let lastError = null
+
+  const retry = appleRetry(job)
+  try {
+    for (const [i, file] of files.entries()) {
+      throwIfCancelled(job)
+      const name = path.basename(file, path.extname(file))
+      progressState.downloadDone = i
+      progressState.downloadPartial = 0
+      applyProgress(job, progressState, { message: `Upgrading to ${label} (${i}/${total})`, currentTrack: name })
+      const trackStaging = path.join(jobStaging, `t${i}`)
+      try {
+        const source = await findUpgradeSource(file, { settings, retry })
+        if (!job.albumId) {
+          updateJob(job.id, { albumId: source.albumId, artworkUrl: artworkUrl(source.artworkTemplate, 600) || null })
+        }
+        await ensureDir(trackStaging)
+        await writeAmdpConfig({ settings, mediaUserToken: creds.mediaUserToken, stagingRoot: trackStaging })
+        const url = `https://music.apple.com/${encodeURIComponent(job.storefront)}/album/_/${encodeURIComponent(source.albumId)}?i=${encodeURIComponent(source.songId)}`
+        await downloadSingleTrack({ job, trackStaging, settings, creds, url, quality, index: i, progressState })
+        let [staged] = await collectAudioFiles(trackStaging)
+        if (!staged) throw new Error('Apple returned no audio for this download')
+        await assertLosslessDownload(staged.path)
+        if (quality === 'flac') {
+          const conv = await convertDirToFlac(trackStaging, { signal: jobSignal(job) })
+          if (conv.failed) throw new Error('the conversion to FLAC failed')
+          progressState.convertDone = i + 1
+          ;[staged] = await collectAudioFiles(trackStaging)
+        }
+        await assertFullLength(staged.path, source.seconds)
+        const primaryTag = await keepAlbumTags(staged.path, source, settings)
+
+        beginLibraryImport(job)
+        try {
+          upgraded.push(await replaceLibraryFile(file, staged.path))
+          usePrimaryTag ||= primaryTag
+        } finally {
+          invalidateLibraryCache()
+          endLibraryImport(job)
+        }
+        job.stats.done = upgraded.length
+      } catch (err) {
+        throwIfCancelled(job)
+        if (!isSkippableTrackError(job, err)) throw err
+        // Not offered again, also when only the download itself showed it.
+        if (err.code === 'NOT_AVAILABLE') {
+          await rememberUpgradeCheck(path.relative(MUSIC_ROOT, file).split(path.sep).join('/'), job.storefront, false).catch(() => {})
+        }
+        recordSkippedTrack(job, progressState, i, name, err)
+        lastError = err
+      }
+      await fsp.rm(trackStaging, { recursive: true, force: true }).catch(() => {})
+    }
+  } finally {
+    if (upgraded.length > 0) {
+      const dir = path.dirname(files[0])
+      await refreshVersionMarker(dir, quality).catch((err) => console.error('version marker update failed:', err.message))
+      await creditImportedFiles(upgraded, { primaryAlbumArtist: usePrimaryTag })
+      invalidateLibraryCache()
+      triggerNavidromeScan().catch(console.error)
+    }
+  }
+  if (upgraded.length === 0) throw lastError
+
+  updateJob(job.id, {
+    status: 'done',
+    progress: 100,
+    message: `Upgraded ${upgraded.length} track${upgraded.length === 1 ? '' : 's'} to ${label}${failedTracksSuffix(job.stats.failedTracks, job.lastTrackError)}`,
+    finalDir: path.dirname(files[0]),
+  })
+  await appendHistory(job)
+}
+
+// The new file takes over the album and album artist of the old one, so it
+// stays in the same album as tracks that were not upgraded. True when the
+// album artist is the primary artist rather than Apple's full credit.
+async function keepAlbumTags(staged, { isrc, upc, tags: old }, settings) {
+  await writeAudioIdentityTags(staged, { isrc, upc })
+  const current = await readTrackTags(staged)
+  if (old.album && old.album !== current.album && /\.flac$/i.test(staged)) {
+    await writeFlacComments(staged, { ALBUM: [old.album] })
+  }
+  const usePrimary = Boolean(settings.primaryAlbumArtist)
+  if (!old.albumArtist) return usePrimary
+  if (old.albumArtist === current.albumArtist) return false
+  await writeAlbumArtistTag(staged, old.albumArtist, {
+    credit: (usePrimary && current.albumArtist) || undefined,
+  })
+  return usePrimary
 }
 
 async function runLibraryPlaylistFill({
@@ -2445,47 +2838,18 @@ async function runLibraryPlaylistFill({
   const importedPaths = []
   let importContext = null
 
-  for (let i = 0; i < tracks.length; i += 1) {
-    throwIfCancelled(job)
+  // Tracks already in the library (e.g. from an earlier album download) are
+  // referenced in the m3u8 instead of being downloaded again. What this job
+  // imported is only in its own index; the shared one follows other changes.
+  const reuseOwned = async (i, isrc, { sameAlbumOnly = false } = {}) => {
     const track = tracks[i]
-    const trackStaging = path.join(jobStaging, `t${i}`)
-    await ensureDir(trackStaging)
-    await writeAmdpConfig({
-      settings,
-      mediaUserToken: creds.mediaUserToken,
-      stagingRoot: trackStaging,
-    })
-
-    applyProgress(job, progressState, {
-      message: `Downloading playlist (${i}/${tracks.length})`,
-      currentTrack: track.name || null,
-    })
-
-    let albumCatalogId = null
-    let fillTrackIsrc = null
-    try {
-      const raw = await getSong({
-        storefront: job.storefront,
-        id: track.catalogId,
-        language: settings.language,
+    for (const index of [importContext?.index, await scanLibraryOnce()]) {
+      if (!index) continue
+      const existingPath = await findSongPathInLibrary(track.artistName, track.name, isrc, index, {
+        album: track.albumName,
+        sameAlbumOnly,
       })
-      const songData = raw?.data?.[0]
-      fillTrackIsrc = songData?.attributes?.isrc || null
-      const albumRel = songData?.relationships?.albums?.data?.[0]?.id
-      if (albumRel) albumCatalogId = String(albumRel)
-    } catch (err) {
-      console.error('library playlist song lookup failed', track.catalogId, err.message)
-    }
-    // Tracks already in the library (e.g. from an earlier album download)
-    // are referenced in the m3u8 instead of being downloaded again.
-    const existingPath = await findSongPathInLibrary(
-      track.artistName,
-      track.name,
-      fillTrackIsrc,
-      null,
-      { album: track.albumName },
-    )
-    if (existingPath) {
+      if (!existingPath) continue
       importedPaths.push(existingPath)
       job.stats.reused = (job.stats.reused || 0) + 1
       progressState.downloadDone = i + 1
@@ -2493,16 +2857,51 @@ async function runLibraryPlaylistFill({
       applyProgress(job, progressState, {
         message: `Already in library: ${track.name || track.catalogId}`,
       })
-      continue
+      return true
     }
-    if (!albumCatalogId) {
-      job.stats.failed = (job.stats.failed || 0) + 1
-      progressState.downloadDone = i + 1
-      applyProgress(job, progressState, {
-        message: `Skipped ${track.name || track.catalogId} (no album)`,
+    return false
+  }
+
+  for (let i = 0; i < tracks.length; i += 1) {
+    throwIfCancelled(job)
+    const track = tracks[i]
+
+    // Before asking Apple. Tracks of a library playlist come without an ISRC.
+    if (await reuseOwned(i, track.isrc || null, { sameAlbumOnly: !track.isrc })) continue
+
+    applyProgress(job, progressState, {
+      message: `Downloading playlist (${i}/${tracks.length})`,
+      currentTrack: track.name || null,
+    })
+
+    let albumCatalogId = null
+    let fillTrackIsrc = track.isrc || null
+    try {
+      const raw = await getSong({
+        storefront: job.storefront,
+        id: track.catalogId,
+        language: settings.language,
       })
+      const songData = raw?.data?.[0]
+      fillTrackIsrc = songData?.attributes?.isrc || fillTrackIsrc
+      const albumRel = songData?.relationships?.albums?.data?.[0]?.id
+      if (albumRel) albumCatalogId = String(albumRel)
+    } catch (err) {
+      console.error('library playlist song lookup failed', track.catalogId, err.message)
+    }
+    if ((!track.isrc || fillTrackIsrc !== track.isrc) && (await reuseOwned(i, fillTrackIsrc))) continue
+    if (!albumCatalogId) {
+      recordSkippedTrack(job, progressState, i, track.name || track.catalogId, new Error('no album found on Apple Music'))
       continue
     }
+
+    const trackStaging = path.join(jobStaging, `t${i}`)
+    await ensureDir(trackStaging)
+    await writeAmdpConfig({
+      settings,
+      mediaUserToken: creds.mediaUserToken,
+      stagingRoot: trackStaging,
+    })
 
     const url = `https://music.apple.com/${encodeURIComponent(job.storefront)}/album/_/${encodeURIComponent(albumCatalogId)}?i=${encodeURIComponent(track.catalogId)}`
     progressState.downloadDone = i
@@ -2576,13 +2975,13 @@ async function runLibraryPlaylistFill({
     message: 'Finalizing import',
     currentTrack: null,
   })
+  invalidateLibraryCache()
   updateJob(job.id, {
     status: 'done',
     progress: 100,
     message: playlistDoneMessage(job, importedPaths.length, failedTracksSuffix(job.stats.failedTracks, job.lastTrackError)),
     finalDir: path.dirname(playlistPath),
   })
-  invalidateLibraryCache()
   await appendHistory(job)
   await creditImportedFiles(importedPaths)
   triggerNavidromeScan().catch(console.error)
@@ -2769,7 +3168,32 @@ function buildAmdpArgs({ isSong, quality, url }) {
   return args
 }
 
-async function runAmdpDownload({ job, jobStaging, url, quality, isSong, progressState }) {
+// One amdp run, repeated once with a fresh wrapper when decryption broke down.
+async function runAmdpDownload(opts) {
+  const { job, jobStaging, progressState } = opts
+  const { downloadDone } = progressState
+  let result = null
+  let error = null
+  try {
+    result = await runAmdpPass(opts)
+  } catch (err) {
+    error = err
+  }
+  const wrapperFailed = error
+    ? error.code === 'DOWNLOAD_FATAL' && isWrapperFailure(error.message)
+    : result.code !== 0 && isWrapperFailure(`${result.stdout}\n${result.stderr}`)
+  if (wrapperFailed && (await recoverWrapper(job))) {
+    throwIfCancelled(job)
+    await removeUnfinishedAudio(jobStaging)
+    progressState.downloadDone = downloadDone
+    progressState.downloadPartial = 0
+    return runAmdpPass(opts)
+  }
+  if (error) throw error
+  return result
+}
+
+async function runAmdpPass({ job, jobStaging, url, quality, isSong, progressState }) {
   throwIfCancelled(job)
   const ctl = new AbortController()
   state.running.set(job.id, ctl)
@@ -2788,6 +3212,8 @@ async function runAmdpDownload({ job, jobStaging, url, quality, isSong, progress
   let stallReason = null
   let fatalErrorCount = 0
   let fatalAbortReason = null
+  // Jobs with one run per track share the counter; judge this run alone.
+  const errorLinesBefore = job.stats.failed || 0
   const watchdog = setInterval(() => {
     if (stallReason) return
     const idleMs = Date.now() - lastLineAt
@@ -2827,7 +3253,7 @@ async function runAmdpDownload({ job, jobStaging, url, quality, isSong, progress
       }
       return
     }
-    const errorLines = job.stats.failed || 0
+    const errorLines = (job.stats.failed || 0) - errorLinesBefore
     if (errorLines >= MAX_DOWNLOAD_ERRORS * 10 && !stallReason && !fatalAbortReason) {
       fatalAbortReason = `download produced ${errorLines} error lines — likely stuck in a retry loop`
       try {
@@ -2944,6 +3370,9 @@ function parseAmdpSummary(output) {
   return m ? { completed: Number(m[1]), total: Number(m[2]), errors: Number(m[3]) } : null
 }
 
+// Missing lyrics never fail a track, so they are not why a run failed.
+const LYRICS_WARNING_RE = /failed to (get|write) lyrics/i
+
 function amdpFailureLine(output) {
   const lines = String(output || '')
     .split(/\r?\n|\r/)
@@ -2951,7 +3380,10 @@ function amdpFailureLine(output) {
   for (let i = lines.length - 1; i >= 0; i--) {
     // amdp logs this harmless line on every run
     if (/decrypt secret: secret key not initialized/i.test(lines[i])) continue
-    if (/^(Failed to|Error:|Error while)/i.test(lines[i])) return lines[i].slice(0, 260)
+    if (LYRICS_WARNING_RE.test(lines[i])) continue
+    // The error can share its line with the progress bar it interrupted.
+    const m = /^(?:\W*|.*%.*?)((?:Failed to|Error:|Error while).*)$/i.exec(lines[i])
+    if (m) return m[1].slice(0, 260)
   }
   return null
 }
@@ -3081,11 +3513,10 @@ let playlistAlbumLookup = lookupPlaylistAlbums
 // current as tracks land, Apple album records, and per-folder file styles.
 async function createPlaylistImportContext() {
   const settings = await readSettings().catch(() => null)
-  invalidateLibraryCache()
   return {
     settings,
     layout: parsePathTemplate(settings?.pathTemplate),
-    index: await scanLibraryOnce(),
+    index: await scanLibraryForImport(),
     albums: { byUpc: new Map(), byIsrc: new Map() },
     asked: new Set(),
     styles: new Map(),

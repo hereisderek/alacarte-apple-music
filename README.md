@@ -1,10 +1,25 @@
-# alacarte
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/alacarte-dark.svg">
+    <img src="assets/brand/alacarte-light.svg" alt="alacarte" width="320">
+  </picture>
+</p>
 
-Self-hosted Apple Music downloader with a web UI.
+<p align="center">
+  alacarte downloads lossless music from Apple Music, converts it to FLAC and sorts it into
+  a library any media server can read. You host it yourself and use it from the browser, on
+  your computer or your phone.
+</p>
 
-<div align="center">
-  <img src="./assets/hero-album.png" alt="alacarte Album Detail View" width="100%" />
-</div>
+<p align="center">
+  <a href="#quick-start"><img alt="self-hosted with Docker" src="https://img.shields.io/badge/self--hosted-Docker-b64d1d?style=flat-square"></a>
+  <img alt="linux/amd64" src="https://img.shields.io/badge/linux%2Famd64-555?style=flat-square">
+  <a href="LICENSE"><img alt="AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-555?style=flat-square"></a>
+</p>
+
+<p align="center">
+  <img src="assets/hero-album.png" width="100%" alt="Album page of Casiopea in alacarte while its tracks are downloading">
+</p>
 
 ## What it is
 
@@ -16,8 +31,9 @@ alacarte is a browser-based tool that downloads lossless audio from Apple Music,
 - **Lyrics:** embedded lyrics and sidecar `.lrc` files (needs a `media-user-token`).
 - **Queuing:** single tracks, whole albums, playlists, or a bulk pick of an artist's discography (LPs / EPs / Singles).
 - **Library awareness:** what's already in your library is marked, so nothing is downloaded twice.
+- **Quality upgrades:** the Downloads page shows the format of every album and single, and can replace AAC, MP3, Opus and Ogg files with the lossless version from Apple Music.
 - **Explicit / clean:** Apple lists both as separate albums; pick one in Settings, or show both.
-- **Following:** follow an artist to download new releases as they drop, or a playlist to download what's added to it. The check runs on a schedule that scales with how many you follow, to stay under Apple's limits.
+- **Following:** follow an artist to download new releases as they drop, or a playlist to download what's added to it. The check runs on a schedule that scales with how many you follow, to stay under Apple's limits. The playlist list view downloads the missing tracks of many playlists at once.
 
 Settings → Library maintenance fixes artist credits, lyrics and tags for tracks that are already in your library.
 
@@ -36,7 +52,7 @@ By default output lands in `/music/<Artist>/<Album>/01. Track.flac` (or `/music/
       Search, queue and manage your library from your phone.
     </td>
     <td width="50%" align="center">
-      <img src="./assets/status-dashboard.png" alt="Status Dashboard" />
+      <img src="./assets/status-dashboard.png" alt="Status page with system health, the running download and the live backend log" />
       <br />
       <b>Complete system visibility</b><br />
       Live job tracking, health checks and the backend's log as it happens.
@@ -111,7 +127,7 @@ Wrapper response type 4 is a generic StoreServices failure, not a wrong password
 - Download speed is throttled by Apple and varies by time of day.
 - After a download, each track is converted from ALAC to FLAC (unless you turn that off in Settings) and moved into your library.
 - The queue survives page refreshes and container restarts; a download that was running when the container stopped starts again from the beginning.
-- If a job fails (network hiccup, decryption glitch), you can re-queue it manually.
+- If three downloads in a row fail because the wrapper or Apple Music is down, the queue pauses and the rest stay in order. **Retry failed & resume** on Home retries those and carries on. A song that fails on its own does not stop the queue.
 
 ## Language support
 
@@ -153,7 +169,8 @@ The "original" name is what Apple shows in your storefront's own language, so th
 | "Sign in required" health warning | Wrapper isn't authenticated | Go to Settings and complete the login flow |
 | "Wrapper supervisor not reachable" | Wrapper container down or still starting | Verify the wrapper container is healthy via `docker compose ps` and `docker compose logs wrapper` |
 | Downloads stuck at 0% | Apple token expired or wrapper down | Wait a moment; it will auto-retry. If still stuck, restart the stack |
-| Tracks show "failed" | Temporary Apple/server hiccup | Re-queue the album; transient failures usually clear |
+| Tracks show "failed" | Temporary Apple/server hiccup | Use **Retry failed & resume** on Home if the queue paused, otherwise re-queue the album |
+| Every download fails after hours of use, wrapper log shows FairPlay error `-42786` | The wrapper's decryption session went bad | alacarte restarts the wrapper and retries the download by itself, at most once every 10 minutes (`AMDL_WRAPPER_RESTART_COOLDOWN_MS`). If downloads still fail, check `docker compose logs wrapper` |
 | FLAC files are truncated | MP4Box runtime issue | Rebuild the container image and redeploy |
 
 ## Architecture

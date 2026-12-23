@@ -1,30 +1,57 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { ArrowLeft } from 'iconoir-react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentType } from 'react'
+import { Route, Routes, useLocation } from 'react-router-dom'
 import { AnimatePresence } from 'framer-motion'
 import { useTranslation } from 'react-i18next'
 
 import { HomePage } from './pages/Home'
-import { SearchPage } from './pages/Search'
-import { LibraryPage } from './pages/Library'
-import { AlbumPage } from './pages/Album'
-import { ArtistPage } from './pages/Artist'
-import { PlaylistPage } from './pages/Playlist'
-import { CuratorPage, LabelPage } from './pages/Browse'
-import { StatusPage } from './pages/Status'
-import { SettingsPage } from './pages/Settings'
-import { FollowingPage } from './pages/Following'
-import { ImportsPage } from './pages/Imports'
-import { CloudLibraryPage } from './pages/CloudLibrary'
-import { TopBar } from './components/TopBar'
+import { BackButton, TopBar } from './components/TopBar'
 import { PageWrapper } from './components/PageWrapper'
 import { AuthScreen } from './components/AuthScreen'
 import { useHealth } from './hooks/useHealth'
 import { useAppSettings } from './hooks/useAppSettings'
+import { LibraryPresenceProvider } from './hooks/useLibraryPresence'
+import { QueueProvider } from './hooks/useQueue'
 import { applyUiLanguage } from './i18n'
+import { routeLoaders } from './lib/prefetch'
 import { setLook } from './lib/seasons'
 import { Dots } from './components/Dots'
 import { api, type AuthState, setUnauthorizedHandler } from './api/client'
+
+const RELOADED_KEY = 'alacarte.chunkReload'
+
+// After an update the page files an open tab knows about are gone. Reloading
+// gets the new ones; the address already points at the page being opened.
+function lazyPage(load: () => Promise<ComponentType>) {
+  return lazy(async () => {
+    try {
+      return { default: await load() }
+    } catch (err) {
+      const last = Number(sessionStorage.getItem(RELOADED_KEY) || 0)
+      if (Date.now() - last < 60_000) throw err
+      sessionStorage.setItem(RELOADED_KEY, String(Date.now()))
+      window.location.reload()
+      return new Promise<never>(() => {})
+    }
+  })
+}
+
+const SearchPage = lazyPage(() => routeLoaders.search().then((m) => m.SearchPage))
+const LibraryPage = lazyPage(() => routeLoaders.library().then((m) => m.LibraryPage))
+const AlbumPage = lazyPage(() => routeLoaders.album().then((m) => m.AlbumPage))
+const ArtistPage = lazyPage(() => routeLoaders.artist().then((m) => m.ArtistPage))
+const PlaylistPage = lazyPage(() => routeLoaders.playlist().then((m) => m.PlaylistPage))
+const CuratorPage = lazyPage(() => routeLoaders.browse().then((m) => m.CuratorPage))
+const LabelPage = lazyPage(() => routeLoaders.browse().then((m) => m.LabelPage))
+const StatusPage = lazyPage(() => routeLoaders.status().then((m) => m.StatusPage))
+const SettingsPage = lazyPage(() => routeLoaders.settings().then((m) => m.SettingsPage))
+const FollowingPage = lazyPage(() => routeLoaders.following().then((m) => m.FollowingPage))
+const ImportsPage = lazyPage(() => routeLoaders.imports().then((m) => m.ImportsPage))
+const CloudLibraryPage = lazyPage(() => routeLoaders.cloudLibrary().then((m) => m.CloudLibraryPage))
+
+// Start checking auth state immediately at module load so it overlaps with React boot.
+let initialAuthPromise: Promise<AuthState> | null = api.authState()
+// App awaits this and shows the error; until it mounts nobody else does.
+initialAuthPromise.catch(() => {})
 
 type AuthLimits = {
   minPasswordLength: number
@@ -60,7 +87,9 @@ export default function App() {
   const refresh = useCallback(async () => {
     try {
       setBootError(null)
-      const state: AuthState = await api.authState()
+      const pending = initialAuthPromise
+      initialAuthPromise = null
+      const state: AuthState = await (pending || api.authState())
       if (state.authDisabled || state.authed) {
         setGate({ status: 'authed' })
         return
@@ -131,13 +160,24 @@ export default function App() {
     )
   }
 
-  return <AuthedApp />
+  return (
+    <LibraryPresenceProvider>
+      <QueueProvider>
+        <AuthedApp />
+      </QueueProvider>
+    </LibraryPresenceProvider>
+  )
 }
+
+const routeFallback = (
+  <div className="flex justify-center py-16">
+    <Dots />
+  </div>
+)
 
 function AuthedApp() {
   const { health, loading } = useHealth()
   const location = useLocation()
-  const navigate = useNavigate()
   const settings = useAppSettings()
 
   // The UI-language setting lives in backend settings (so it follows the
@@ -145,7 +185,7 @@ function AuthedApp() {
   // i18next whenever settings load or change. 'system' means "follow the
   // browser's language", which i18next-browser-languagedetector handles.
   useEffect(() => {
-    applyUiLanguage(settings?.uiLanguage)
+    if (settings) applyUiLanguage(settings.uiLanguage)
   }, [settings?.uiLanguage])
 
   // The season and appearance follow the user across browsers like the language does.
@@ -179,25 +219,11 @@ function AuthedApp() {
       {/* The page scrolls inside here, under the chrome, as nori's does: the document itself never scrolls,
           so a phone's toolbars stay put and the dock never moves. The column is the top bar's width. */}
       <main ref={mainRef} id="main" className="fixed inset-0 isolate overflow-y-auto overscroll-contain">
-        {/* The way back, as nori's desktop has it: a disc beside what the page is about, left of the column
-            where there is room (over its corner where there is not). It stays where it is while a long list
-            scrolls under it. */}
-        {detail && (
-          <button
-            type="button"
-            onClick={() => navigate(-1)}
-            className="glyph chrome fixed left-[max(8px,calc((100%-var(--scrollbar,0px)-1040px)/2-56px))] top-[max(20px,env(safe-area-inset-top))] z-20 !h-10 !w-10 md:top-[84px]"
-            aria-label="Back"
-          >
-            <ArrowLeft className="h-5 w-5" />
-          </button>
-        )}
-        <div
-          className={`mx-auto w-full max-w-[calc(1040px+2*var(--gutter))] px-[var(--gutter)] pb-[calc(140px+env(safe-area-inset-bottom))] md:pb-12 ${
-            'pt-[max(20px,env(safe-area-inset-top))] md:pt-[84px]'
-          }`}
-        >
-          <AnimatePresence mode="wait">
+        <div className="mx-auto w-full max-w-[calc(var(--column)+2*var(--gutter))] px-[var(--gutter)] pt-[var(--top-h)] pb-[calc(140px+env(safe-area-inset-bottom))] md:pb-12">
+          {detail && <BackButton mobile />}
+          <Suspense fallback={routeFallback}>
+            {/* Keyed so that going from one album or artist to the next starts a new page; without it the last
+                one's errors, banners and follow state stay on screen. */}
             <Routes location={location} key={location.pathname}>
               <Route path="/" element={<PageWrapper><HomePage /></PageWrapper>} />
               <Route path="/search" element={<PageWrapper><SearchPage /></PageWrapper>} />
@@ -214,7 +240,7 @@ function AuthedApp() {
               <Route path="/status" element={<PageWrapper><StatusPage /></PageWrapper>} />
               <Route path="/settings" element={<PageWrapper><SettingsPage /></PageWrapper>} />
             </Routes>
-          </AnimatePresence>
+          </Suspense>
         </div>
       </main>
     </>
@@ -223,4 +249,3 @@ function AuthedApp() {
 
 /** Pages reached from another one, which offer a way back; the sections in the chrome do not. */
 const DETAIL = /^\/(album|artist|playlist|curator|label)\//
-
