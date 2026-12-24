@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
@@ -24,9 +25,9 @@ export function normalizeUpc(value) {
 }
 
 /**
- * Read ISRC / UPC / BARCODE (and the album name, as `album`, when tagged) from a FLAC Vorbis comment block, the comment
+ * Read ISRC / UPC / BARCODE (and `album` and `artist`, when tagged) from a FLAC Vorbis comment block, the comment
  * packet of an Ogg file, or the iTunes freeform atoms amdp writes into .m4a
- * files. Walks the FLAC
+ * files (those also get their `codec`: alac, aac or atmos). Walks the FLAC
  * metadata block chain with seeks, so comment blocks after large PICTURE
  * blocks are found too (ffmpeg remuxes reorder blocks). Fail-soft.
  */
@@ -154,7 +155,8 @@ async function readMp4IdentityTags(filePath) {
         if (size > MAX_MOOV_BYTES) return empty
         const moov = Buffer.alloc(size - headerLen)
         await fh.read(moov, 0, moov.length, offset + headerLen)
-        return parseMp4MoovIdentity(moov)
+        const codec = mp4AudioCodec(moov)
+        return { ...parseMp4MoovIdentity(moov), ...(codec ? { codec } : {}) }
       }
       offset += size
     }
@@ -181,6 +183,23 @@ function findMp4Box(buf, start, end, type) {
   return null
 }
 
+const MP4_CODECS = { alac: 'alac', mp4a: 'aac', 'ec-3': 'atmos', 'ac-3': 'atmos', 'ac-4': 'atmos' }
+
+// moov > trak > mdia > minf > stbl > stsd (full box + entry count) > first entry
+function mp4AudioCodec(moov) {
+  for (const trak of mp4Boxes(moov)) {
+    if (trak.type !== 'trak') continue
+    let box = trak
+    for (const type of ['mdia', 'minf', 'stbl', 'stsd']) {
+      box = box && findMp4Box(moov, box.start, box.end, type)
+    }
+    if (!box || box.start + 16 > box.end) continue
+    const codec = MP4_CODECS[moov.toString('latin1', box.start + 12, box.start + 16)]
+    if (codec) return codec
+  }
+  return null
+}
+
 // moov > [udta >] meta (full box) > ilst > '----' { mean, name, data }
 export function parseMp4MoovIdentity(moov) {
   const out = { isrc: '', upc: '' }
@@ -192,10 +211,11 @@ export function parseMp4MoovIdentity(moov) {
   const ilst = findMp4Box(moov, meta.start + 4, meta.end, 'ilst')
   if (!ilst) return out
   for (const item of mp4Boxes(moov, ilst.start, ilst.end)) {
-    if (item.type === '\xa9alb' && !out.album) {
+    const textKey = item.type === '\xa9alb' ? 'album' : item.type === '\xa9ART' ? 'artist' : null
+    if (textKey) {
       const data = findMp4Box(moov, item.start, item.end, 'data')
-      const album = data ? moov.toString('utf8', data.start + 8, data.end).trim() : ''
-      if (album) out.album = album
+      const text = data ? moov.toString('utf8', data.start + 8, data.end).trim() : ''
+      if (text && !out[textKey]) out[textKey] = text
       continue
     }
     if (item.type !== '----') continue
@@ -251,6 +271,7 @@ function extractVorbisIdentity(block) {
     let isrc = ''
     let upc = ''
     let album = ''
+    let artist = ''
     for (let i = 0; i < commentCount; i++) {
       if (o + 4 > block.length) break
       const len = block.readUInt32LE(o)
@@ -266,9 +287,10 @@ function extractVorbisIdentity(block) {
       if (key === 'ISRC' && !isrc) isrc = normalizeIsrc(val)
       else if ((key === 'UPC' || key === 'BARCODE') && !upc) upc = normalizeUpc(val)
       else if (key === 'ALBUM' && !album) album = val
+      else if (key === 'ARTIST' && !artist) artist = val
     }
-    // album only when tagged, so callers comparing { isrc, upc } keep working
-    return album ? { isrc, upc, album } : { isrc, upc }
+    // only when tagged, so callers comparing { isrc, upc } keep working
+    return { isrc, upc, ...(album ? { album } : {}), ...(artist ? { artist } : {}) }
   } catch {
     return empty
   }
@@ -398,19 +420,17 @@ export function readAudioIdentityTagsSync(filePath) {
 }
 
 /**
- * Write ISRC / BARCODE (and optional extra) vorbis comments into a FLAC via
- * an ffmpeg stream-copy remux (lossless, keeps all existing metadata).
- * Fail-soft: returns false on any problem and never touches the original
- * file on failure.
+ * Write ISRC / BARCODE (and optional extra) vorbis comments into a FLAC,
+ * keeping all other metadata. Fail-soft: returns false on any problem.
  *
  * `extra` is an arbitrary string-keyed map of additional Vorbis comment
  * fields to set — used by the Library Output language feature to stamp
  * ORIGINAL_TITLE / ORIGINAL_ALBUM / ORIGINAL_ARTIST (see queue.mjs). Vorbis
  * comments accept any field name, so this reuses the same identity-tag
- * remux instead of a separate write path.
+ * write instead of a separate path.
  */
 // Writes to one file run one after another: downloads and the tag backfill
-// both stamp files, and a stamp remuxes through a fixed temp file name.
+// both stamp files, and each write starts from the tags it read.
 const stampQueues = new Map()
 
 export function writeAudioIdentityTags(filePath, tags = {}) {
@@ -434,25 +454,13 @@ async function stampIdentityTags(filePath, { isrc, upc, extra } = {}) {
       ? Object.entries(extra).filter(([, v]) => v != null && String(v).trim())
       : []
   if (!isrcNorm && !upcNorm && extraEntries.length === 0) return false
-  const tmp = path.join(
-    path.dirname(filePath),
-    `.${path.basename(filePath)}.stamp-tmp.flac`,
-  )
-  const args = ['-y', '-nostdin', '-v', 'error', '-i', filePath, '-map_metadata', '0', '-c', 'copy']
-  if (isrcNorm) args.push('-metadata', `ISRC=${isrcNorm}`)
-  if (upcNorm) args.push('-metadata', `BARCODE=${upcNorm}`)
+  const fields = {}
+  if (isrcNorm) fields.ISRC = [isrcNorm]
+  if (upcNorm) fields.BARCODE = [upcNorm]
   for (const [key, value] of extraEntries) {
-    args.push('-metadata', `${key}=${String(value).trim()}`)
+    fields[key] = [String(value).trim()]
   }
-  args.push(tmp)
-  try {
-    await execFileAsync('ffmpeg', args, { timeout: 60_000 })
-    await fsp.rename(tmp, filePath)
-    return true
-  } catch {
-    await fsp.rm(tmp, { force: true }).catch(() => {})
-    return false
-  }
+  return rewriteFlacComments(filePath, fields)
 }
 
 /**
@@ -493,6 +501,20 @@ export async function readAudioMetaTags(filePath) {
     }
   } catch {
     return empty
+  }
+}
+
+/** Length of an audio file in seconds, or null when ffprobe cannot tell. */
+export async function readAudioDuration(filePath) {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', filePath],
+      { timeout: 10_000 },
+    )
+    return Number.parseFloat(stdout) || null
+  } catch {
+    return null
   }
 }
 
@@ -581,9 +603,10 @@ export async function readFlacComments(filePath) {
 
 /**
  * Replaces the given Vorbis comment fields in a FLAC, one entry per value, so
- * multi-valued tags (ARTISTS, COMPOSER) can be written, which the ffmpeg
- * remux cannot do. Only the metadata is rebuilt; audio frames are copied
- * byte for byte into a temp file that replaces the original.
+ * multi-valued tags (ARTISTS, COMPOSER) can be written, which ffmpeg cannot
+ * do. Only the metadata is rebuilt: in place when it fits the space it has,
+ * otherwise the audio frames are copied byte for byte into a temp file that
+ * replaces the original.
  */
 export function writeFlacComments(filePath, fields) {
   const key = path.resolve(filePath)
@@ -595,6 +618,29 @@ export function writeFlacComments(filePath, fields) {
   }
   run.then(release, release)
   return run
+}
+
+const FLAC_REWRITE_PADDING_BYTES = 4096
+const MAX_FLAC_BLOCK_LEN = 0xffffff
+
+function serializeFlacHeader(blocks) {
+  const parts = [Buffer.from('fLaC', 'ascii')]
+  blocks.forEach((b, i) => {
+    const h = Buffer.alloc(4)
+    h[0] = (i === blocks.length - 1 ? 0x80 : 0) | b.type
+    h.writeUIntBE(b.data.length, 1, 3)
+    parts.push(h, b.data)
+  })
+  return Buffer.concat(parts)
+}
+
+// Library scans skip folders whose mtime did not move, and writing into a file
+// does not move it. Adding and removing a name does, and unlike utimes() needs
+// no ownership of the folder.
+async function touchDir(dir) {
+  const probe = path.join(dir, `.${crypto.randomUUID()}.touch`)
+  await fsp.writeFile(probe, '').catch(() => {})
+  await fsp.rm(probe, { force: true }).catch(() => {})
 }
 
 async function rewriteFlacComments(filePath, fields) {
@@ -609,17 +655,38 @@ async function rewriteFlacComments(filePath, fields) {
     for (const [k, values] of Object.entries(fields)) {
       for (const v of values || []) vorbis.comments.push([k.toUpperCase(), String(v)])
     }
+    const vorbisData = buildVorbisBlock(vorbis)
+    if (vorbisData.length > MAX_FLAC_BLOCK_LEN) return false
+
     const blocks = meta.blocks.filter((b) => b.type !== 4 && b.type !== 1)
-    blocks.splice(1, 0, { type: 4, data: buildVorbisBlock(vorbis) })
-    const header = [Buffer.from('fLaC', 'ascii')]
-    blocks.forEach((b, i) => {
-      const h = Buffer.alloc(4)
-      h[0] = (i === blocks.length - 1 ? 0x80 : 0) | b.type
-      h.writeUIntBE(b.data.length, 1, 3)
-      header.push(h, b.data)
-    })
+    blocks.splice(1, 0, { type: 4, data: vorbisData })
+
+    // Fast path: if the updated metadata fits inside the existing metadata +
+    // padding region before audioOffset, patch the header in place without
+    // copying tens of megabytes of audio frames. A hard-linked file is always
+    // rewritten, so the other link keeps its content.
+    const { nlink } = await fsp.stat(filePath)
+    const neededBytes = 4 + blocks.reduce((sum, b) => sum + 4 + b.data.length, 0)
+    const slack = meta.audioOffset - neededBytes
+    if (nlink === 1 && (slack === 0 || (slack >= 4 && slack - 4 <= MAX_FLAC_BLOCK_LEN))) {
+      const inPlaceBlocks =
+        slack >= 4 ? [...blocks, { type: 1, data: Buffer.alloc(slack - 4) }] : blocks
+      const headerBuf = serializeFlacHeader(inPlaceBlocks)
+      const fh = await fsp.open(filePath, 'r+')
+      try {
+        await fh.writeFile(headerBuf)
+      } finally {
+        await fh.close()
+      }
+      await touchDir(path.dirname(filePath))
+      return true
+    }
+
+    // Slow path: metadata grew past existing padding; rewrite once with a
+    // fresh 4 KB padding block so subsequent tag updates patch in place.
+    const rewriteBlocks = [...blocks, { type: 1, data: Buffer.alloc(FLAC_REWRITE_PADDING_BYTES) }]
     const out = fs.createWriteStream(tmp)
-    out.write(Buffer.concat(header))
+    out.write(serializeFlacHeader(rewriteBlocks))
     await pipeline(fs.createReadStream(filePath, { start: meta.audioOffset }), out)
     await fsp.rename(tmp, filePath)
     return true
@@ -726,7 +793,7 @@ export async function readTrackTags(filePath) {
     year,
     track: number('TRACKNUMBER', 'TRACK'),
     disc: number('DISCNUMBER', 'DISC'),
-    isrc: normalizeIsrc(first('ISRC')) || null,
+    isrc: normalizeIsrc(first('ISRC', 'TSRC')) || null,
     upc: normalizeUpc(first('BARCODE', 'UPC')) || null,
     compilation: compilation === '1' || /^true$/i.test(compilation || ''),
   }

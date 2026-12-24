@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import type { ReactNode } from 'react'
+import { memo, type ReactNode } from 'react'
 import {
   Xmark as X,
   CheckCircle as CheckCircle2,
@@ -23,13 +23,15 @@ type Props = {
   dragHandle?: ReactNode
 }
 
-export function QueueItem({ job, onMoveTop, dragHandle }: Props) {
+export const QueueItem = memo(function QueueItem({ job, onMoveTop, dragHandle }: Props) {
   const { t } = useTranslation()
   const cancelled = Boolean(job.cancelled || job.error === 'Cancelled')
   const unavailable = Boolean(job.unavailable)
   const StatusIcon =
     job.status === 'done'
-      ? CheckCircle2
+      ? job.partial
+        ? AlertCircle
+        : CheckCircle2
       : cancelled
         ? CircleSlash
         : unavailable
@@ -39,13 +41,16 @@ export function QueueItem({ job, onMoveTop, dragHandle }: Props) {
         : job.status === 'running'
           ? Loader2
           : Clock
-  // A download under way is "you, now" (the accent); a failure the error color; the rest quiet.
+  // A download under way is "you, now" (the accent); a failure the error color, a done job with
+  // missing tracks the warning color; the rest quiet.
   const statusColor =
     job.status === 'failed' && !cancelled && !unavailable
       ? 'text-rose-500'
       : job.status === 'running'
         ? 'text-accent'
-        : 'text-quiet'
+        : job.partial
+          ? 'text-amber-500'
+          : 'text-quiet'
   const spin = job.status === 'running' ? 'animate-spin' : ''
 
   const onCancel = async () => {
@@ -149,4 +154,4 @@ export function QueueItem({ job, onMoveTop, dragHandle }: Props) {
       )}
     </div>
   )
-}
+})

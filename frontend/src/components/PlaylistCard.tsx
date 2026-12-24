@@ -1,12 +1,13 @@
-import { useMemo } from 'react'
+import { memo } from 'react'
 import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 
 import { api, artworkSrcSet, artworkUrl, type Playlist } from '../api/client'
 import { cx } from '../lib/cx'
+import { prefetchRoute } from '../lib/prefetch'
 import { useDownloadQualityPrompt } from '../hooks/useDownloadQualityPrompt'
 import { useLibraryPresence } from '../hooks/useLibraryPresence'
-import { useQueue } from '../hooks/useQueue'
+import { usePlaylistJob } from '../hooks/useQueue'
 import { useTouchMode } from '../hooks/useTouchMode'
 import { DownloadButton } from './DownloadButton'
 
@@ -17,34 +18,15 @@ type Props = {
   userCreatedBadge?: boolean
 }
 
-export function PlaylistCard({ playlist, href, libraryId = null, userCreatedBadge = false }: Props) {
+export const PlaylistCard = memo(function PlaylistCard({ playlist, href, libraryId = null, userCreatedBadge = false }: Props) {
   const { t } = useTranslation()
-  const { jobs } = useQueue()
   const { ready, isPlaylistInLibrary, verifyPlaylistPresence } = useLibraryPresence()
   const touchMode = useTouchMode()
   const { chooseDownloadQuality, qualityPrompt } = useDownloadQualityPrompt()
   const presenceLookup = libraryId ? { id: libraryId } : playlist
   const blocked = isPlaylistInLibrary(presenceLookup)
   const targetHref = href || `/playlist/${playlist.id}`
-  const matching = useMemo(() => {
-    const active = jobs.find(
-      (j) =>
-        j.kind === 'playlist' &&
-        ((libraryId && j.libraryPlaylistId === libraryId) || j.playlistId === playlist.id) &&
-        (j.status === 'queued' || j.status === 'running'),
-    )
-    if (active) return active
-    if (blocked) {
-      return (
-        jobs.find(
-          (j) =>
-            j.kind === 'playlist' &&
-            ((libraryId && j.libraryPlaylistId === libraryId) || j.playlistId === playlist.id),
-        ) || null
-      )
-    }
-    return null
-  }, [jobs, playlist.id, libraryId, blocked])
+  const matching = usePlaylistJob(playlist.id, libraryId, blocked)
   const busyOrDone =
     !!matching &&
     (matching.status === 'running' ||
@@ -56,7 +38,11 @@ export function PlaylistCard({ playlist, href, libraryId = null, userCreatedBadg
   return (
     <div className="group relative flex min-w-0 flex-col">
       <div className="plate relative aspect-square w-full overflow-hidden rounded-card">
-        <Link to={targetHref} className="block h-full w-full">
+        <Link
+          to={targetHref}
+          onMouseEnter={() => prefetchRoute('/playlist/')}
+          className="block h-full w-full"
+        >
           {thumb ? (
             <img
               src={thumb}
@@ -134,4 +120,4 @@ export function PlaylistCard({ playlist, href, libraryId = null, userCreatedBadg
       </div>
     </div>
   )
-}
+})
