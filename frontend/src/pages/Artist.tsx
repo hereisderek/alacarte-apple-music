@@ -28,23 +28,34 @@ import {
     ReleaseScopePicker,
     releaseScopeLabel,
 } from "../components/ReleaseScopePicker";
-import { CoverWash } from "../components/CoverWash";
+import { useCoverTint } from "../hooks/useCoverTint";
 import { useLibraryPresence } from "../hooks/useLibraryPresence";
-import { useActivityFeed } from "../hooks/useActivityFeed";
+import { useFollowingLiveState } from "../hooks/useFollowingLiveState";
 import { useAppSettings } from "../hooks/useAppSettings";
+import { getViewCache, isViewFresh, setViewCache } from "../lib/viewCache";
 
 export function ArtistPage() {
     const { t } = useTranslation();
     const { id } = useParams<{ id: string }>();
-    const [artist, setArtist] = useState<ArtistT | null>(null);
-    const [albums, setAlbums] = useState<Album[]>([]);
+    const artistCacheKey = id ? `artist:${id}` : "";
+    const cachedArtistView = artistCacheKey
+        ? getViewCache<{ artist: ArtistT; albums: Album[] }>(artistCacheKey)
+        : null;
+    const [artist, setArtist] = useState<ArtistT | null>(
+        cachedArtistView?.artist ?? null,
+    );
+    useCoverTint(artist?.artworkTemplate);
+    const [albums, setAlbums] = useState<Album[]>(
+        cachedArtistView?.albums ?? [],
+    );
     const [error, setError] = useState<string | null>(null);
     const [modalOpen, setModalOpen] = useState(false);
     const [followModalOpen, setFollowModalOpen] = useState(false);
-    const [following, setFollowing] = useState(false);
+    const [following, setFollowing] = useState(
+        () => Boolean(id && getViewCache<boolean>(`followedArtist:${id}`)),
+    );
     const [followSubmitting, setFollowSubmitting] = useState(false);
     const [queuedCount, setQueuedCount] = useState(0);
-    const [queuedSkipped, setQueuedSkipped] = useState(0);
     const [followBanner, setFollowBanner] = useState<
         null | "followed" | "unfollowed"
     >(null);
@@ -54,7 +65,7 @@ export function ArtistPage() {
     const [followReleaseScope, setFollowReleaseScope] =
         useState<ReleaseScope>("everything");
     const { isAlbumInLibrary } = useLibraryPresence();
-    const { followingState } = useActivityFeed();
+    const { followingState } = useFollowingLiveState();
     const appSettings = useAppSettings();
 
     useEffect(() => {
@@ -66,13 +77,10 @@ export function ArtistPage() {
     }, [id, followingState]);
 
     useEffect(() => {
-        if (!queuedCount && !queuedSkipped) return;
-        const timer = setTimeout(() => {
-            setQueuedCount(0);
-            setQueuedSkipped(0);
-        }, 6000);
+        if (!queuedCount) return;
+        const timer = setTimeout(() => setQueuedCount(0), 6000);
         return () => clearTimeout(timer);
-    }, [queuedCount, queuedSkipped]);
+    }, [queuedCount]);
 
     useEffect(() => {
         if (!followBanner) return;
@@ -87,16 +95,27 @@ export function ArtistPage() {
 
     useEffect(() => {
         if (!id) return;
+        const key = `artist:${id}`;
+        const cached = getViewCache<{ artist: ArtistT; albums: Album[] }>(key);
+        if (cached) {
+            setArtist(cached.artist);
+            setAlbums(cached.albums);
+            if (isViewFresh(key)) return;
+        } else {
+            setArtist(null);
+            setAlbums([]);
+        }
         let cancelled = false;
         api.artist(id)
             .then((r) => {
+                setViewCache(key, { artist: r.artist, albums: r.albums });
                 if (!cancelled) {
                     setArtist(r.artist);
                     setAlbums(r.albums);
                 }
             })
             .catch((err) => {
-                if (!cancelled) {
+                if (!cancelled && !cached) {
                     setError(err.message || t("artist.loadError"));
                 }
             });
@@ -107,10 +126,15 @@ export function ArtistPage() {
 
     useEffect(() => {
         if (!id) return;
+        const key = `followedArtist:${id}`;
+        const cached = getViewCache<boolean>(key);
+        if (cached !== null) setFollowing(cached);
         let cancelled = false;
         api.followedArtist(id)
             .then((r) => {
-                if (!cancelled) setFollowing(Boolean(r.artist));
+                const isFollowing = Boolean(r.artist);
+                setViewCache(key, isFollowing);
+                if (!cancelled) setFollowing(isFollowing);
             })
             .catch(() => {});
         return () => {
@@ -142,8 +166,10 @@ export function ArtistPage() {
                 quality,
                 followReleaseScope,
             );
-            setFollowing(Boolean(result.artist));
-            setQueuedCount(downloadNow ? result.queued.length : 0);
+            const isFollowing = Boolean(result.artist);
+            setFollowing(isFollowing);
+            setViewCache(`followedArtist:${id}`, isFollowing);
+            setQueuedCount(result.queued);
             setFollowBanner("followed");
         } catch (err: any) {
             setError(err.message || t("artist.failedToFollow"));
@@ -160,6 +186,7 @@ export function ArtistPage() {
         try {
             await api.unfollowArtist(id);
             setFollowing(false);
+            setViewCache(`followedArtist:${id}`, false);
             setFollowBanner("unfollowed");
         } catch (err: any) {
             setError(err.message || t("artist.failedToUnfollow"));
@@ -169,10 +196,10 @@ export function ArtistPage() {
     };
 
     return (
-        <div className="w-full">
+        <div className="artist-page w-full">
             <div className="messages">
             <AnimatePresence>
-                {(queuedCount > 0 || queuedSkipped > 0) && (
+                {queuedCount > 0 && (
                     <motion.div
                         key="queued-banner"
                         initial={{ opacity: 0, y: 8 }}
@@ -182,34 +209,12 @@ export function ArtistPage() {
                         className="message"
                     >
                         <div>
-                            {queuedCount > 0 && (
-                                <>
-                                    {t("artist.queuedAlbums", { count: queuedCount })}
-                                    {queuedSkipped > 0 && <span className="text-quiet"> · </span>}
-                                </>
-                            )}
-                            {queuedSkipped > 0 && (
-                                <span className="text-quiet">
-                                    {t("cloudLibrary.alreadyInLibrary", { count: queuedSkipped })}
-                                </span>
-                            )}
-                            {queuedCount > 0 && (
-                                <>
-                                    {" "}
-                                    <Link
-                                        to="/"
-                                    >
-                                        {t("artist.openActivity")}
-                                    </Link>
-                                </>
-                            )}
+                            {t("artist.queuedAlbums", { count: queuedCount })}{" "}
+                            <Link to="/">{t("artist.openActivity")}</Link>
                         </div>
                         <button
                             type="button"
-                            onClick={() => {
-                                setQueuedCount(0);
-                                setQueuedSkipped(0);
-                            }}
+                            onClick={() => setQueuedCount(0)}
                             aria-label={t("artist.dismiss")}
                             className="glyph h-9 w-9"
                         >
@@ -263,11 +268,10 @@ export function ArtistPage() {
             {error && <Badge variant="bad">{error}</Badge>}
             {artist && (
                 <>
-                    <CoverWash template={artist.artworkTemplate} />
-                    <ArtistBanner template={artist.artworkTemplate} />
-                    <header className="flex min-h-[calc(max(340px,52vh)-110px)] flex-col items-center justify-end gap-4 pb-2 text-center md:min-h-[calc(max(420px,64vh)-110px)]">
+                    {artist.artworkTemplate && <ArtistBanner template={artist.artworkTemplate} />}
+                    <header className="artist-head flex flex-col items-center justify-end gap-3 pb-2 text-center md:items-start md:text-left">
                         <div>
-                            <h1 className="text-[34px] font-extrabold leading-[1.1] tracking-[-1px] md:text-[44px]">
+                            <h1 className="break-words text-[34px] font-extrabold leading-[1.1] tracking-[-1px] md:text-[44px]">
                                 {artist.name}
                             </h1>
                             {artist.genreNames && artist.genreNames.length > 0 && (
@@ -276,7 +280,7 @@ export function ArtistPage() {
                                 </div>
                             )}
                         </div>
-                        <div className="flex w-full flex-wrap items-center justify-center gap-2.5 md:w-auto">
+                        <div className="flex w-full flex-wrap items-center justify-center gap-2.5 md:w-auto md:gap-1.5">
                             {following ? (
                                 <Button
                                     onClick={() => setUnfollowModalOpen(true)}
@@ -317,7 +321,11 @@ export function ArtistPage() {
                         ) : (
                             <div className="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-x-3 gap-y-5 md:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]">
                                 {albums.map((a) => (
-                                    <AlbumCard key={a.id} album={a} />
+                                    <AlbumCard
+                                        key={a.id}
+                                        album={a}
+                                        hideArtist={a.artistId ? a.artistId === artist.id : a.artistName === artist.name}
+                                    />
                                 ))}
                             </div>
                         )}
@@ -330,10 +338,7 @@ export function ArtistPage() {
                 artistName={artist?.name || t("artist.artistLabel")}
                 albums={albums}
                 inLibraryMap={inLibraryAlbums}
-                onQueued={(n, skipped) => {
-                    setQueuedCount(n);
-                    setQueuedSkipped(skipped);
-                }}
+                onQueued={setQueuedCount}
             />
             <Modal
                 open={followModalOpen}
@@ -467,16 +472,17 @@ export function ArtistPage() {
 // than the page as the page scrolls and fades as it goes.
 function ArtistBanner({ template }: { template?: string | null }) {
     const [loaded, setLoaded] = useState(false);
-    const ref = useRef<HTMLDivElement | null>(null);
+    const ref = useRef<HTMLImageElement | null>(null);
     const src = artworkUrl(template, 1400);
     useEffect(() => {
         const b = ref.current;
         const page = document.getElementById("main");
-        if (!b || !page) return;
+        const banner = b?.parentElement;
+        if (!b || !banner || !page) return;
         const moved = () => {
             const top = page.scrollTop;
             b.style.transform = `translateY(${(top * 0.55).toFixed(1)}px)`;
-            b.style.opacity = String(1 + Math.max(-0.8, -top / b.offsetHeight));
+            banner.style.opacity = String(1 + Math.max(-0.8, -top / b.offsetHeight));
         };
         moved();
         page.addEventListener("scroll", moved, { passive: true });
@@ -484,25 +490,18 @@ function ArtistBanner({ template }: { template?: string | null }) {
     }, []);
     return (
         <div
-            ref={ref}
             aria-hidden
-            className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-[max(340px,52vh)] overflow-hidden will-change-transform md:h-[max(420px,64vh)]"
+            className="pointer-events-none absolute inset-x-0 top-0 -z-10 artist-banner overflow-hidden"
         >
             {src && (
                 <img
+                    ref={ref}
                     src={src}
                     alt=""
                     onLoad={() => setLoaded(true)}
-                    className={`absolute inset-0 h-full w-full object-cover object-[50%_30%] transition-opacity duration-[400ms] ease-out ${loaded ? "opacity-100" : "opacity-0"}`}
+                    className={`absolute inset-0 h-full w-full will-change-transform object-cover object-[50%_30%] transition-opacity duration-[400ms] ease-out ${loaded ? "opacity-100" : "opacity-0"}`}
                 />
             )}
-            <div
-                className="absolute inset-0"
-                style={{
-                    background:
-                        "linear-gradient(transparent 45%, color-mix(in srgb, var(--page) 70%, transparent) 78%, var(--page))",
-                }}
-            />
         </div>
     );
 }

@@ -12,6 +12,7 @@
     "queueDownload": "Mettre en file d'attente"
   },
   "nav": {
+    "back": "Retour",
     "home": "Accueil",
     "browse": "Explorer",
     "search": "Rechercher",
@@ -228,7 +229,7 @@
     "letOctoFiestaUseAlacarte": "Autoriser octo-fiesta à utiliser alacarte",
     "octoFiestaLinkText": "octo-fiesta de filipton",
     "octoFiestaDescription": "est un proxy Subsonic qui ajoute Apple Music à vos applis de musique via alacarte.",
-    "octoFiestaSetupHint": "Configurez ceci dans octo-fiesta (utilisez une adresse alacarte accessible depuis octo-fiesta). Les deux doivent monter le même dossier de musique.",
+    "octoFiestaSetupHint": "Garde MUSIC_PATH pour ta bibliothèque. Monte un dossier séparé en lecture et écriture dans les deux conteneurs. Indique son chemin dans chaque conteneur avec AMDL_OCTO_PATH dans alacarte et le chemin ci-dessous dans octo-fiesta. Utilise une adresse accessible depuis octo-fiesta.",
     "hideToken": "Masquer le jeton",
     "showToken": "Afficher le jeton",
     "copyToken": "Copier le jeton",
@@ -531,7 +532,8 @@
     "abortConfirmTitle_other": "Annuler {{count}} téléchargements actifs ?",
     "abortConfirmBody": "Cela annule tous les téléchargements en file d'attente et en cours. L'historique des téléchargements terminés est conservé.",
     "cancel": "Annuler",
-    "aborting": "Annulation…"
+    "aborting": "Annulation…",
+    "backfillWaiting": "{{count}} autres pistes de listes rejoindront la file à mesure qu'elle se vide."
   },
   "library": {
     "loadFailed": "Échec du chargement de la bibliothèque",
@@ -580,7 +582,28 @@
     "deleteSongBody": "Cela supprime le fichier du morceau et son fichier de paroles associé de votre bibliothèque.",
     "deletePlaylistTitle": "Supprimer la playlist « {{name}} » ?",
     "deletePlaylistBody": "Cela supprime le fichier .m3u8 et tout dossier audio sous Playlists/{{name}}/ via l'API de la bibliothèque.",
-    "cancel": "Annuler"
+    "cancel": "Annuler",
+    "lossyTracks_one": "{{count}} piste est dans un format avec perte.",
+    "lossyTracks_other": "{{count}} pistes sont dans un format avec perte.",
+    "upgrade": "Améliorer…",
+    "upgradeTitle": "Passer en qualité sans perte",
+    "upgradeBody": "Les fichiers sélectionnés seront remplacés par des versions {{format}}.",
+    "upgradeable_zero": "Aucune ne peut être améliorée.",
+    "upgradeable_one": "{{count}} peut être améliorée.",
+    "upgradeable_other": "{{count}} peuvent être améliorées.",
+    "upgradeUnchecked_one": "{{count}} piste n'a pas encore été vérifiée.",
+    "upgradeUnchecked_other": "{{count}} pistes n'ont pas encore été vérifiées.",
+    "upgradeCheck_one": "Vérifier {{count}} piste",
+    "upgradeCheck_other": "Vérifier {{count}} pistes",
+    "upgradeCheckAgain": "Vérifier à nouveau",
+    "upgradeChecking": "Vérification {{done}} sur {{total}}",
+    "upgradeCheckStop": "Arrêter",
+    "upgradePart": "{{part}} pistes sur {{count}}",
+    "upgradeCheckFailed": "Impossible de lancer la vérification",
+    "upgradeStart_one": "Améliorer {{count}} piste",
+    "upgradeStart_other": "Améliorer {{count}} pistes",
+    "upgradeQueued": "En file d'attente",
+    "upgradeFailed": "Impossible de mettre les améliorations en file d'attente"
   },
   "queue": {
     "activeCount": "Actifs ({{count}})",
@@ -589,7 +612,14 @@
     "noCompletedDownloads": "Aucun téléchargement terminé pour le moment.",
     "pause": "Mettre la file en pause",
     "resume": "Reprendre la file",
-    "pausedNotice": "File en pause. Le téléchargement en cours se termine, rien de nouveau ne démarre tant que vous ne reprenez pas."
+    "pausedNotice": "File en pause. Le téléchargement en cours se termine, rien de nouveau ne démarre tant que vous ne reprenez pas.",
+    "interrupted": {
+      "wrapper": "File en pause : le service de téléchargement ne fonctionne plus",
+      "apple": "File en pause : Apple Music est injoignable"
+    },
+    "failedCount": "{{count}} en échec",
+    "waitingCount": "{{count}} en attente, dans l'ordre",
+    "retryFailed": "Réessayer les échecs et reprendre"
   },
   "cloudLibrary": {
     "albumsLower": "albums",
@@ -678,8 +708,6 @@
     "notOnAppleMusic": "{{count}} absentes d'Apple Music",
     "syncedAt": "Synchronisé {{time}}",
     "waitingFirstSync": "En attente de la première synchronisation",
-    "tracksDownloading_one": "{{count}} piste en cours de téléchargement…",
-    "tracksDownloading_other": "{{count}} pistes en cours de téléchargement…",
     "syncNow": "Synchroniser maintenant",
     "unfollow": "Se désabonner",
     "complete": "Terminé",
@@ -692,7 +720,30 @@
     "relativeSecondsAgo": "il y a {{count}} s",
     "relativeMinutesAgo": "il y a {{count}} min",
     "relativeHoursAgo": "il y a {{count}} h",
-    "relativeDaysAgo": "il y a {{count}} j"
+    "relativeDaysAgo": "il y a {{count}} j",
+    "viewCards": "Cartes",
+    "viewList": "Liste",
+    "missingOnly": "Incomplètes seulement",
+    "nothingMissing": "Il ne manque de pistes à aucune liste.",
+    "selectAll": "Tout sélectionner ({{count}})",
+    "selectedCount": "{{count}} sélectionnées",
+    "selectPlaylist": "Sélectionner {{name}}",
+    "inQueue": "{{count}} dans la file",
+    "bulkCounting": "Décompte des pistes manquantes…",
+    "bulkDownloadTitle_one": "Télécharger {{count}} piste manquante ?",
+    "bulkDownloadTitle_other": "Télécharger {{count}} pistes manquantes ?",
+    "bulkDownloadBody_one": "Depuis {{count}} liste. Les pistes ajoutées plus tard continueront de se télécharger seules.",
+    "bulkDownloadBody_other": "Depuis {{count}} listes. Une piste présente dans plusieurs listes est téléchargée une fois, et celles ajoutées plus tard continueront de se télécharger seules.",
+    "bulkAlreadyQueued_one": "{{count}} autre est déjà dans la file.",
+    "bulkAlreadyQueued_other": "{{count}} autres sont déjà dans la file.",
+    "bulkNotSynced_one": "{{count}} liste n'est pas encore entièrement synchronisée, certaines de ses pistes ne sont pas comptées.",
+    "bulkNotSynced_other": "{{count}} listes ne sont pas encore entièrement synchronisées, certaines de leurs pistes ne sont pas comptées.",
+    "futureOnly": "Ajouts futurs seulement",
+    "futureOnlyTitle_one": "Télécharger seulement les ajouts futurs de {{count}} liste ?",
+    "futureOnlyTitle_other": "Télécharger seulement les ajouts futurs de {{count}} listes ?",
+    "futureOnlyBody": "Les pistes déjà présentes sont laissées telles quelles, y compris les manquantes qui attendent encore d'entrer dans la file. Les téléchargements déjà dans la file se terminent.",
+    "futureOnlyDone_one": "{{count}} liste télécharge désormais seulement les ajouts futurs.",
+    "futureOnlyDone_other": "{{count}} listes téléchargent désormais seulement les ajouts futurs."
   },
   "search": {
     "searchFailed": "Échec de la recherche",
