@@ -1,14 +1,15 @@
-import { useMemo } from 'react'
+import { memo } from 'react'
 import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 
 import { api, artworkSrcSet, artworkUrl, type Album } from '../api/client'
 import { stripYear } from '../lib/format'
 import { cx } from '../lib/cx'
+import { prefetchRoute } from '../lib/prefetch'
 import { useAppSettings } from '../hooks/useAppSettings'
 import { useDownloadQualityPrompt } from '../hooks/useDownloadQualityPrompt'
 import { useLibraryPresence } from '../hooks/useLibraryPresence'
-import { useQueue } from '../hooks/useQueue'
+import { useAlbumJob } from '../hooks/useQueue'
 import { useTouchMode } from '../hooks/useTouchMode'
 import { DownloadButton } from './DownloadButton'
 import { ResolvedMediaLink } from './ResolvedMediaLink'
@@ -17,11 +18,11 @@ type Props = {
   album: Album
   size?: 'sm' | 'md'
   alreadyInLibrary?: boolean
+  hideArtist?: boolean
 }
 
-export function AlbumCard({ album, size = 'md', alreadyInLibrary = false }: Props) {
+export const AlbumCard = memo(function AlbumCard({ album, size = 'md', alreadyInLibrary = false, hideArtist = false }: Props) {
   const { t } = useTranslation()
-  const { jobs } = useQueue()
   const { ready, isAlbumInLibrary, verifyAlbumPresence, getAlbumTrackPresence } = useLibraryPresence()
   const touchMode = useTouchMode()
   const appSettings = useAppSettings()
@@ -38,16 +39,7 @@ export function AlbumCard({ album, size = 'md', alreadyInLibrary = false }: Prop
   )
   const fullByTracks = Boolean(trackPresence?.complete)
   const blocked = alreadyInLibrary || fullByTracks || (!trackPresence && isAlbumInLibrary(album))
-  const matching = useMemo(() => {
-    const active = jobs.find(
-      (j) =>
-        j.albumId === album.id &&
-        (j.status === 'queued' || j.status === 'running'),
-    )
-    if (active) return active
-    if (blocked) return jobs.find((j) => j.albumId === album.id) || null
-    return null
-  }, [jobs, album.id, blocked])
+  const matching = useAlbumJob(album.id, blocked)
   const busyOrDone =
     (!!matching &&
       (matching.status === 'running' ||
@@ -57,7 +49,11 @@ export function AlbumCard({ album, size = 'md', alreadyInLibrary = false }: Prop
   return (
     <div className="group relative flex min-w-0 flex-col">
       <div className="plate relative aspect-square w-full overflow-hidden rounded-card">
-        <Link to={`/album/${album.id}`} className="block h-full w-full">
+        <Link
+          to={`/album/${album.id}`}
+          onMouseEnter={() => prefetchRoute('/album/')}
+          className="block h-full w-full"
+        >
           {thumb ? (
             <img
               src={thumb}
@@ -145,17 +141,19 @@ export function AlbumCard({ album, size = 'md', alreadyInLibrary = false }: Prop
           </Link>
         </div>
         <div className="truncate text-[12.5px] leading-4 text-quiet">
-          <ResolvedMediaLink
-            kind="artist"
-            artistId={album.artistId}
-            artistName={album.artistName}
-            className="transition-colors hover:text-white"
-          >
-            {album.artistName}
-          </ResolvedMediaLink>
-          {album.year ? ` · ${album.year}` : ''}
+          {!hideArtist && (
+            <ResolvedMediaLink
+              kind="artist"
+              artistId={album.artistId}
+              artistName={album.artistName}
+              className="transition-colors hover:text-white"
+            >
+              {album.artistName}
+            </ResolvedMediaLink>
+          )}
+          {album.year ? (hideArtist ? album.year : ` · ${album.year}`) : ''}
         </div>
       </div>
     </div>
   )
-}
+})

@@ -12,6 +12,7 @@
     "queueDownload": "ダウンロードをキューに追加"
   },
   "nav": {
+    "back": "戻る",
     "home": "ホーム",
     "browse": "見つける",
     "search": "検索",
@@ -228,7 +229,7 @@
     "letOctoFiestaUseAlacarte": "octo-fiesta から alacarte を利用できるようにする",
     "octoFiestaLinkText": "filipton の octo-fiesta",
     "octoFiestaDescription": "は Subsonic プロキシで、alacarte 経由で音楽アプリに Apple Music を追加します。",
-    "octoFiestaSetupHint": "以下を octo-fiesta 側で設定してください（octo-fiesta から到達できる alacarte のアドレスを使用）。両方とも同じ音楽フォルダーをマウントしている必要があります。",
+    "octoFiestaSetupHint": "MUSIC_PATH はライブラリ用のままにします。別のフォルダーを両方のコンテナに読み書き可能でマウントし、各コンテナ内のパスを alacarte の AMDL_OCTO_PATH と octo-fiesta の下記のパスに設定してください。octo-fiesta から接続できるアドレスを使ってください。",
     "hideToken": "トークンを隠す",
     "showToken": "トークンを表示",
     "copyToken": "トークンをコピー",
@@ -530,7 +531,8 @@
     "abortConfirmTitle_other": "アクティブなダウンロード {{count}} 件を中止しますか？",
     "abortConfirmBody": "キュー内および実行中のすべてのダウンロードがキャンセルされます。完了済みの履歴は保持されます。",
     "cancel": "キャンセル",
-    "aborting": "中止しています…"
+    "aborting": "中止しています…",
+    "backfillWaiting": "キューが空き次第、プレイリストの残り {{count}} 曲が追加されます。"
   },
   "library": {
     "loadFailed": "ライブラリの読み込みに失敗しました",
@@ -579,7 +581,28 @@
     "deleteSongBody": "この曲のファイルと歌詞サイドカーがライブラリから削除されます。",
     "deletePlaylistTitle": "プレイリスト「{{name}}」を削除しますか？",
     "deletePlaylistBody": "ライブラリ API を通じて、.m3u8 ファイルと Playlists/{{name}}/ 配下の音声フォルダーが削除されます。",
-    "cancel": "キャンセル"
+    "cancel": "キャンセル",
+    "lossyTracks_one": "{{count}} 曲が非可逆形式です。",
+    "lossyTracks_other": "{{count}} 曲が非可逆形式です。",
+    "upgrade": "アップグレード…",
+    "upgradeTitle": "ロスレスにアップグレード",
+    "upgradeBody": "選択したファイルを {{format}} 版に置き換えます。",
+    "upgradeable_zero": "アップグレードできる曲はありません。",
+    "upgradeable_one": "{{count}} 曲をアップグレードできます。",
+    "upgradeable_other": "{{count}} 曲をアップグレードできます。",
+    "upgradeUnchecked_one": "{{count}} 曲が未確認です。",
+    "upgradeUnchecked_other": "{{count}} 曲が未確認です。",
+    "upgradeCheck_one": "{{count}} 曲を確認",
+    "upgradeCheck_other": "{{count}} 曲を確認",
+    "upgradeCheckAgain": "もう一度確認",
+    "upgradeChecking": "確認中 {{done}} / {{total}}",
+    "upgradeCheckStop": "停止",
+    "upgradePart": "{{count}} 曲中 {{part}} 曲",
+    "upgradeCheckFailed": "確認を開始できませんでした",
+    "upgradeStart_one": "{{count}} 曲をアップグレード",
+    "upgradeStart_other": "{{count}} 曲をアップグレード",
+    "upgradeQueued": "待機中",
+    "upgradeFailed": "アップグレードをキューに追加できませんでした"
   },
   "queue": {
     "activeCount": "アクティブ（{{count}}）",
@@ -588,7 +611,14 @@
     "noCompletedDownloads": "完了したダウンロードはまだありません。",
     "pause": "キューを一時停止",
     "resume": "キューを再開",
-    "pausedNotice": "キューは一時停止中です。現在のダウンロードは完了し、再開するまで新しいダウンロードは始まりません。"
+    "pausedNotice": "キューは一時停止中です。現在のダウンロードは完了し、再開するまで新しいダウンロードは始まりません。",
+    "interrupted": {
+      "wrapper": "キューを一時停止しました：ダウンロードサービスが動作していません",
+      "apple": "キューを一時停止しました：Apple Music に接続できません"
+    },
+    "failedCount": "{{count}} 件失敗",
+    "waitingCount": "{{count}} 件が順番に待機中",
+    "retryFailed": "失敗分を再試行して再開"
   },
   "cloudLibrary": {
     "albumsLower": "アルバム",
@@ -677,8 +707,6 @@
     "notOnAppleMusic": "{{count}} 件が Apple Music にありません",
     "syncedAt": "{{time}} に同期",
     "waitingFirstSync": "初回同期待ち",
-    "tracksDownloading_one": "{{count}} 曲をダウンロード中…",
-    "tracksDownloading_other": "{{count}} 曲をダウンロード中…",
     "syncNow": "今すぐ同期",
     "unfollow": "フォロー解除",
     "complete": "完了",
@@ -691,7 +719,25 @@
     "relativeSecondsAgo": "{{count}}秒前",
     "relativeMinutesAgo": "{{count}}分前",
     "relativeHoursAgo": "{{count}}時間前",
-    "relativeDaysAgo": "{{count}}日前"
+    "relativeDaysAgo": "{{count}}日前",
+    "viewCards": "カード",
+    "viewList": "リスト",
+    "missingOnly": "不足ありのみ",
+    "nothingMissing": "曲が不足しているプレイリストはありません。",
+    "selectAll": "すべて選択（{{count}}）",
+    "selectedCount": "{{count}} 件選択中",
+    "selectPlaylist": "{{name}} を選択",
+    "inQueue": "キューに {{count}} 曲",
+    "bulkCounting": "不足している曲を数えています…",
+    "bulkDownloadTitle_one": "不足している {{count}} 曲をダウンロードしますか？",
+    "bulkDownloadTitle_other": "不足している {{count}} 曲をダウンロードしますか？",
+    "bulkDownloadBody": "{{count}} 件のプレイリストが対象です。複数のリストにある曲は一度だけダウンロードされ、今後追加される曲はこれまでどおり自動でダウンロードされます。",
+    "bulkAlreadyQueued": "ほかに {{count}} 曲がすでにキューにあります。",
+    "bulkNotSynced": "{{count}} 件のプレイリストは同期が完了していないため、一部の曲が含まれていません。",
+    "futureOnly": "今後の追加のみ",
+    "futureOnlyTitle": "{{count}} 件のプレイリストで今後の追加分だけをダウンロードしますか？",
+    "futureOnlyBody": "現在リストにある曲は、キュー待ちの不足分も含めてそのままにします。すでにキューにあるダウンロードは完了します。",
+    "futureOnlyDone": "{{count}} 件のプレイリストは今後の追加分だけをダウンロードします。"
   },
   "search": {
     "searchFailed": "検索に失敗しました",
