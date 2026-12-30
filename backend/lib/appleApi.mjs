@@ -1,4 +1,8 @@
+<<<<<<< HEAD
 import https from 'node:https'
+=======
+import { isMissingCatalogResource } from './appleErrors.mjs'
+>>>>>>> upstream/main
 import { getBearerToken, invalidateBearerCache } from './appleToken.mjs'
 import { AppleRateLimitedError, appleGateway, currentLane } from './appleGateway.mjs'
 
@@ -121,12 +125,15 @@ async function apiGet(url, opts = {}) {
   const caller = callerOf()
   if (opts.signal) return apiGetOnce(url, opts, caller)
   const key = `${currentLane()}|${url}|${opts.language || ''}|${opts.mediaUserToken ? 1 : 0}`
-  let pending = inFlightGets.get(key)
-  if (!pending) {
-    pending = apiGetOnce(url, opts, caller).finally(() => inFlightGets.delete(key))
-    inFlightGets.set(key, pending)
+  let entry = inFlightGets.get(key)
+  if (!entry) {
+    const promise = apiGetOnce(url, opts, caller).finally(() => inFlightGets.delete(key))
+    entry = { promise, waiters: 0 }
+    inFlightGets.set(key, entry)
   }
-  return structuredClone(await pending)
+  entry.waiters += 1
+  const data = await entry.promise
+  return entry.waiters > 1 ? structuredClone(data) : data
 }
 
 async function apiGetOnce(url, { language = '', mediaUserToken, signal } = {}, caller) {
@@ -267,14 +274,83 @@ export async function getSong({ storefront, id, language = 'en-US' }) {
   return apiGet(url, { language })
 }
 
+// The downloader selects a track by ID inside the album. A library ID
+// redirected by the catalog must be replaced in the download URL too.
+export async function resolveSongTrack({ storefront, songId, albumId, language = 'en-US' }) {
+  const loadAlbum = async (id, wanted) => {
+    const album = (await getAlbum({ storefront, id, language }))?.data?.[0]
+    const tracks = album?.relationships?.tracks
+    if (!tracks?.data) return album
+    const count = album.attributes?.trackCount
+    const truncated = tracks.next || tracks.data.length < count
+    if (truncated && !tracks.data.some((t) => String(t.id) === wanted)) {
+      const path = `${BASE}/${encodeURIComponent(storefront)}/albums/${encodeURIComponent(id)}/tracks`
+      const rest = await fetchRestOfList(path, {
+        from: tracks.data.length, limit: 100, maxItems: count || 10000, language,
+      })
+      if (!rest.complete) throw new Error('Could not load the remaining album tracks')
+      tracks.data.push(...rest.items)
+    }
+    return album
+  }
+
+  const requested = String(songId)
+  let album
+  if (albumId) {
+    try {
+      album = await loadAlbum(albumId, requested)
+    } catch (err) {
+      if (!isMissingCatalogResource(err)) throw err
+    }
+  }
+  let track = album && audioTracks(album).find((t) => String(t.id) === requested)
+  if (!track) {
+    const song = (await getSong({ storefront, id: requested, language }))?.data?.[0]
+    const parent = song?.relationships?.albums?.data?.[0]?.id
+    if (!parent && !album) throw new Error('Could not resolve parent album for song')
+    const canonical = String(song?.id || requested)
+    if (parent && String(parent) !== String(albumId)) album = await loadAlbum(parent, canonical)
+    const tracks = album ? audioTracks(album) : []
+    track = tracks.find((t) => String(t.id) === canonical)
+    const isrc = song?.attributes?.isrc
+    if (!track && isrc) {
+      const matches = tracks.filter((t) => t.attributes?.isrc === isrc)
+      if (matches.length === 1) track = matches[0]
+    }
+  }
+  if (!album?.id || !track?.id || !track.attributes?.name) {
+    throw new Error(`Could not match song ${requested} to a track on its Apple Music album`)
+  }
+  return { album, track }
+}
+
+const ARTIST_NEWEST_VIEWS = ['singles', 'full-albums', 'live-albums', 'compilation-albums']
+
+// The albums list comes most popular first and stops at 50, so a new release
+// can be missing from it. The views are newest first; what only they have is
+// added to the end of the list.
 export async function getArtist({ storefront, id, language = 'en-US' }) {
   const qs = new URLSearchParams({
     include: 'albums',
     'limit[albums]': '50',
+    views: ARTIST_NEWEST_VIEWS.join(','),
     l: language,
   })
   const url = `${BASE}/${encodeURIComponent(storefront)}/artists/${encodeURIComponent(id)}?${qs.toString()}`
-  return apiGet(url, { language })
+  const raw = await apiGet(url, { language })
+  const artist = raw?.data?.[0]
+  const albums = artist?.relationships?.albums?.data
+  if (albums) {
+    const listed = new Set(albums.map((album) => album.id))
+    for (const view of ARTIST_NEWEST_VIEWS) {
+      for (const album of artist.views?.[view]?.data || []) {
+        if (album.type !== 'albums' || !album.attributes || listed.has(album.id)) continue
+        listed.add(album.id)
+        albums.push(album)
+      }
+    }
+  }
+  return raw
 }
 
 export async function getPlaylist({ storefront, id, language = 'en-US' }) {

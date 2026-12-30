@@ -149,6 +149,17 @@ export function useActivityFeed() {
     const sequenceRef = useRef(0);
     const jobFeedSignatureRef = useRef(new Map<string, string>());
     const wrapperPhaseRef = useRef("");
+    const pendingTerminalRef = useRef<ActivityTerminalLine[]>([]);
+    const terminalFlushRafRef = useRef<number | null>(null);
+
+    useEffect(() => {
+        return () => {
+            if (terminalFlushRafRef.current !== null) {
+                cancelAnimationFrame(terminalFlushRafRef.current);
+                terminalFlushRafRef.current = null;
+            }
+        };
+    }, []);
 
     const nextId = () => {
         sequenceRef.current += 1;
@@ -200,11 +211,23 @@ export function useActivityFeed() {
     };
 
     const appendTerminalLine = (line: ActivityTerminalLine) => {
-        setTerminalLines((prev) => {
-            const next = [...prev, line];
-            return next.length <= MAX_TERMINAL_LINES
-                ? next
-                : next.slice(next.length - MAX_TERMINAL_LINES);
+        pendingTerminalRef.current.push(line);
+        // A background tab gets no frames, so the lines wait here meanwhile.
+        if (pendingTerminalRef.current.length > MAX_TERMINAL_LINES) {
+            pendingTerminalRef.current.shift();
+        }
+        if (terminalFlushRafRef.current !== null) return;
+        terminalFlushRafRef.current = requestAnimationFrame(() => {
+            terminalFlushRafRef.current = null;
+            const batch = pendingTerminalRef.current;
+            if (batch.length === 0) return;
+            pendingTerminalRef.current = [];
+            setTerminalLines((prev) => {
+                const next = [...prev, ...batch];
+                return next.length <= MAX_TERMINAL_LINES
+                    ? next
+                    : next.slice(next.length - MAX_TERMINAL_LINES);
+            });
         });
     };
 
@@ -586,13 +609,17 @@ function makeJobFeedItem(job: Job, ts: number, id: string): ActivityFeedItem {
             ? "Track imported"
             : job.kind === "playlist"
               ? "Playlist imported"
-              : "Album imported";
+              : job.kind === "upgrade"
+                ? "Quality upgraded"
+                : "Album imported";
     const queuedTitle =
         job.kind === "song"
             ? "Queued track import"
             : job.kind === "playlist"
               ? "Queued playlist import"
-              : "Queued album import";
+              : job.kind === "upgrade"
+                ? "Queued quality upgrade"
+                : "Queued album import";
     if (job.status === "done") {
         return {
             id,

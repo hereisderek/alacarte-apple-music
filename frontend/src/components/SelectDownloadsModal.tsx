@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { motion } from 'framer-motion'
 import {
   Xmark as X,
   TaskList as ListChecks,
@@ -35,7 +34,7 @@ type Props = {
   artistName: string
   albums: Album[]
   inLibraryMap?: Record<string, boolean>
-  onQueued?: (queued: number, skippedExisting: number) => void
+  onQueued?: (queued: number) => void
 }
 
 export function SelectDownloadsModal({
@@ -66,6 +65,10 @@ export function SelectDownloadsModal({
     }
   }, [open, albums, inLibraryMap, appSettings?.quality])
 
+  const albumsById = useMemo(
+    () => new Map(albums.map((a) => [a.id, a])),
+    [albums],
+  )
   const lpIds = useMemo(
     () => albums.filter((a) => kindOf(a) === 'LP').map((a) => a.id),
     [albums],
@@ -140,19 +143,11 @@ export function SelectDownloadsModal({
     setSubmitting(true)
     setError(null)
     try {
-      const ids = albums
-        .filter((a) => selected.has(a.id) && !inLibraryMap[a.id])
-        .map((a) => a.id)
+      const chosen = albums.filter((a) => selected.has(a.id) && !inLibraryMap[a.id])
       const quality = appSettings?.promptForDownloadQuality ? selectedQuality : undefined
-      // one request for the whole selection: the backend skips albums that
-      // are already in the library instead of aborting the queue on them
-      const res = await api.enqueueBulk(ids, quality)
-      if (res.queued > 0 || res.skippedExisting > 0) {
-        onQueued?.(res.queued, res.skippedExisting)
-        onClose()
-      } else {
-        setError(res.errors[0]?.error || t('selectDownloadsModal.failedToQueueDownloads'))
-      }
+      const { queued } = await api.enqueueBulk(chosen, quality)
+      onQueued?.(queued)
+      onClose()
     } catch (err: any) {
       setError(err?.message || t('selectDownloadsModal.failedToQueueDownloads'))
     } finally {
@@ -204,7 +199,7 @@ export function SelectDownloadsModal({
         ) : (
           <ul className="flex flex-col gap-1">
             {displayOrder.map((id) => {
-              const a = albums.find((x) => x.id === id)
+              const a = albumsById.get(id)
               if (!a) return null
               return (
                 <AlbumRow
@@ -297,7 +292,7 @@ function AlbumRow({
   const kind = kindOf(album)
   const KindIcon = kind === 'Single' ? Music2 : kind === 'EP' ? Disc3 : AlbumIcon
   return (
-    <motion.li layout transition={{ type: 'spring', stiffness: 420, damping: 34 }}>
+    <li>
       <div className="flex items-center gap-3 rounded-[14px] px-3 py-2 transition-colors hover:bg-[var(--hover)]">
         <input
           type="checkbox"
@@ -327,6 +322,6 @@ function AlbumRow({
         </Badge>
         {blocked && <Badge className="shrink-0">{t('selectDownloadsModal.inLibrary')}</Badge>}
       </div>
-    </motion.li>
+    </li>
   )
 }

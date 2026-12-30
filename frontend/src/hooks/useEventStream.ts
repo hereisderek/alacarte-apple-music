@@ -27,12 +27,14 @@ const EVENT_TYPES = [
   'playlist-following.check',
   'playlist-following.download',
   'playlist-following.updated',
+  'playlist-following.backfill',
   'cloud-library.download-all.progress',
   'tags.backfill.progress',
   'lyrics.backfill.progress',
   'artists.backfill.progress',
   'library.move.progress',
   'library.changed',
+  'library.upgrades.check',
 ] as const
 
 // One shared EventSource per tab: browsers allow ~6 connections per host,

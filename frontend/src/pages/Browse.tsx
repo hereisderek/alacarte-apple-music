@@ -17,30 +17,36 @@ import { Badge } from "../components/Badge";
 import { Button } from "../components/Button";
 import { StaggeredList, StaggeredItem } from "../components/StaggeredList";
 import { useLibraryPresence } from "../hooks/useLibraryPresence";
-import { CoverWash } from "../components/CoverWash";
+import { useCoverTint } from "../hooks/useCoverTint";
+import { getViewCache, setViewCache } from "../lib/viewCache";
 
 const GRID =
     "grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-x-3 gap-y-5 md:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]";
 
 function useBrowse<T>(
+    kind: string,
     id: string | undefined,
     load: (id: string, storefront: string | null) => Promise<T>,
 ) {
     const { t } = useTranslation();
     const storefront = useSearchParams()[0].get("storefront");
-    const [data, setData] = useState<T | null>(null);
+    const cacheKey = id ? `browse:${kind}:${id}:${storefront || ""}` : null;
+    const cached = cacheKey ? getViewCache<T>(cacheKey, 10 * 60 * 1000) : null;
+    const [data, setData] = useState<T | null>(cached);
     const [error, setError] = useState<string | null>(null);
     useEffect(() => {
-        if (!id) return;
+        if (!id || !cacheKey) return;
         let cancelled = false;
-        setData(null);
+        const freshCache = getViewCache<T>(cacheKey, 10 * 60 * 1000);
+        setData(freshCache);
         setError(null);
         load(id, storefront)
             .then((r) => {
+                setViewCache(cacheKey, r);
                 if (!cancelled) setData(r);
             })
             .catch((err) => {
-                if (!cancelled) setError(err.message || t("artist.loadError"));
+                if (!cancelled && !freshCache) setError(err.message || t("artist.loadError"));
             });
         return () => {
             cancelled = true;
@@ -50,11 +56,11 @@ function useBrowse<T>(
     return { data, error };
 }
 
-// A curator's or label's head: a page about one image, so the page wears its colors and its wash.
+// A curator's or label's head: the page takes its hue from the artwork.
 function Header({ kind, item, children }: { kind: string; item: BrowseHeader; children?: React.ReactNode }) {
+    useCoverTint(item.artworkTemplate);
     return (
         <header className="pb-1 pt-6">
-            <CoverWash template={item.artworkTemplate} />
             <div className="caption mb-1">{kind}</div>
             <h1 className="text-[31px] leading-10 md:text-[34px] md:leading-[42px]">
                 {item.name}
@@ -85,7 +91,7 @@ function Section({ title, empty, emptyText, children }: { title: string; empty: 
 export function CuratorPage() {
     const { t } = useTranslation();
     const { id } = useParams<{ id: string }>();
-    const { data, error } = useBrowse(id, api.curator);
+    const { data, error } = useBrowse("curator", id, api.curator);
     return (
         <div className="flex w-full flex-col gap-[var(--gap-section)]">
             {error && <Badge variant="bad">{error}</Badge>}
@@ -114,19 +120,16 @@ export function CuratorPage() {
 export function LabelPage() {
     const { t } = useTranslation();
     const { id } = useParams<{ id: string }>();
-    const { data, error } = useBrowse(id, api.label);
+    const { data, error } = useBrowse("label", id, api.label);
     const [modalOpen, setModalOpen] = useState(false);
-    const [queuedStats, setQueuedStats] = useState({ queued: 0, skippedExisting: 0 });
+    const [queuedCount, setQueuedCount] = useState(0);
     const { isAlbumInLibrary } = useLibraryPresence();
 
     useEffect(() => {
-        if (!queuedStats.queued && !queuedStats.skippedExisting) return;
-        const timer = setTimeout(
-            () => setQueuedStats({ queued: 0, skippedExisting: 0 }),
-            6000,
-        );
+        if (!queuedCount) return;
+        const timer = setTimeout(() => setQueuedCount(0), 6000);
         return () => clearTimeout(timer);
-    }, [queuedStats]);
+    }, [queuedCount]);
 
     const albums = useMemo(() => data?.albums || [], [data]);
 
@@ -149,7 +152,7 @@ export function LabelPage() {
         <div className="flex w-full flex-col gap-[var(--gap-section)]">
             <div className="messages">
             <AnimatePresence>
-                {(queuedStats.queued > 0 || queuedStats.skippedExisting > 0) && (
+                {queuedCount > 0 && (
                     <motion.div
                         key="queued-banner"
                         initial={{ opacity: 0, y: -8, scale: 0.98 }}
@@ -159,31 +162,12 @@ export function LabelPage() {
                         className="message"
                     >
                         <div>
-                            {queuedStats.queued > 0 && (
-                                <>
-                                    {t("artist.queuedAlbums", { count: queuedStats.queued })}
-                                    {queuedStats.skippedExisting > 0 && <span className="text-quiet"> · </span>}
-                                </>
-                            )}
-                            {queuedStats.skippedExisting > 0 && (
-                                <span className="text-quiet">
-                                    {t("cloudLibrary.alreadyInLibrary", { count: queuedStats.skippedExisting })}
-                                </span>
-                            )}
-                            {queuedStats.queued > 0 && (
-                                <>
-                                    {" "}
-                                    <Link
-                                        to="/"
-                                    >
-                                        {t("artist.openActivity")}
-                                    </Link>
-                                </>
-                            )}
+                            {t("artist.queuedAlbums", { count: queuedCount })}{" "}
+                            <Link to="/">{t("artist.openActivity")}</Link>
                         </div>
                         <button
                             type="button"
-                            onClick={() => setQueuedStats({ queued: 0, skippedExisting: 0 })}
+                            onClick={() => setQueuedCount(0)}
                             aria-label={t("artist.dismiss")}
                             className="glyph h-9 w-9"
                         >
@@ -230,9 +214,7 @@ export function LabelPage() {
                 artistName={data?.label.name || t("browse.labelLabel")}
                 albums={albums}
                 inLibraryMap={inLibraryAlbums}
-                onQueued={(queued, skippedExisting) =>
-                    setQueuedStats({ queued, skippedExisting })
-                }
+                onQueued={setQueuedCount}
             />
         </div>
     );

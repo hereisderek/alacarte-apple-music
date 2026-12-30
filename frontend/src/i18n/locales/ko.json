@@ -12,6 +12,7 @@
     "queueDownload": "다운로드 대기열에 추가"
   },
   "nav": {
+    "back": "뒤로",
     "home": "홈",
     "browse": "둘러보기",
     "search": "검색",
@@ -228,7 +229,7 @@
     "letOctoFiestaUseAlacarte": "octo-fiesta에서 alacarte 사용 허용",
     "octoFiestaLinkText": "filipton의 octo-fiesta",
     "octoFiestaDescription": "는 Subsonic 프록시로, alacarte를 통해 음악 앱에 Apple Music을 추가합니다.",
-    "octoFiestaSetupHint": "octo-fiesta에서 다음을 설정하세요 (octo-fiesta가 접근할 수 있는 alacarte 주소 사용). 두 서비스는 동일한 음악 폴더를 마운트해야 합니다.",
+    "octoFiestaSetupHint": "MUSIC_PATH는 라이브러리용으로 유지하세요. 두 컨테이너에 별도 폴더를 읽기 및 쓰기 가능하게 마운트하세요. 각 컨테이너의 경로를 alacarte의 AMDL_OCTO_PATH와 아래 octo-fiesta 경로에 지정하세요. octo-fiesta에서 접근할 수 있는 주소를 사용하세요.",
     "hideToken": "토큰 숨기기",
     "showToken": "토큰 표시",
     "copyToken": "토큰 복사",
@@ -530,7 +531,8 @@
     "abortConfirmTitle_other": "진행 중인 다운로드 {{count}}개를 중단할까요?",
     "abortConfirmBody": "대기 중이거나 실행 중인 모든 다운로드가 취소됩니다. 완료된 기록은 유지됩니다.",
     "cancel": "취소",
-    "aborting": "중단 중…"
+    "aborting": "중단 중…",
+    "backfillWaiting": "대기열에 자리가 나면 플레이리스트 트랙 {{count}}개가 더 추가됩니다."
   },
   "library": {
     "loadFailed": "라이브러리를 불러오지 못했습니다",
@@ -579,7 +581,28 @@
     "deleteSongBody": "라이브러리에서 곡 파일과 가사 파일이 삭제됩니다.",
     "deletePlaylistTitle": "플레이리스트 \"{{name}}\"을(를) 삭제할까요?",
     "deletePlaylistBody": "라이브러리 API를 통해 .m3u8 파일과 Playlists/{{name}}/ 아래의 오디오 폴더가 삭제됩니다.",
-    "cancel": "취소"
+    "cancel": "취소",
+    "lossyTracks_one": "트랙 {{count}}개가 손실 형식입니다.",
+    "lossyTracks_other": "트랙 {{count}}개가 손실 형식입니다.",
+    "upgrade": "업그레이드…",
+    "upgradeTitle": "무손실로 업그레이드",
+    "upgradeBody": "선택한 파일을 {{format}} 버전으로 교체합니다.",
+    "upgradeable_zero": "업그레이드할 수 있는 트랙이 없습니다.",
+    "upgradeable_one": "{{count}}개를 업그레이드할 수 있습니다.",
+    "upgradeable_other": "{{count}}개를 업그레이드할 수 있습니다.",
+    "upgradeUnchecked_one": "트랙 {{count}}개를 아직 확인하지 않았습니다.",
+    "upgradeUnchecked_other": "트랙 {{count}}개를 아직 확인하지 않았습니다.",
+    "upgradeCheck_one": "트랙 {{count}}개 확인",
+    "upgradeCheck_other": "트랙 {{count}}개 확인",
+    "upgradeCheckAgain": "다시 확인",
+    "upgradeChecking": "확인 중 {{done}} / {{total}}",
+    "upgradeCheckStop": "중지",
+    "upgradePart": "트랙 {{count}}개 중 {{part}}개",
+    "upgradeCheckFailed": "확인을 시작하지 못했습니다",
+    "upgradeStart_one": "트랙 {{count}}개 업그레이드",
+    "upgradeStart_other": "트랙 {{count}}개 업그레이드",
+    "upgradeQueued": "대기 중",
+    "upgradeFailed": "업그레이드를 대기열에 추가하지 못했습니다"
   },
   "queue": {
     "activeCount": "진행 중 ({{count}})",
@@ -588,7 +611,14 @@
     "noCompletedDownloads": "아직 완료된 다운로드가 없습니다.",
     "pause": "대기열 일시정지",
     "resume": "대기열 재개",
-    "pausedNotice": "대기열이 일시정지되었습니다. 현재 다운로드는 끝까지 진행되고, 재개할 때까지 새 다운로드는 시작되지 않습니다."
+    "pausedNotice": "대기열이 일시정지되었습니다. 현재 다운로드는 끝까지 진행되고, 재개할 때까지 새 다운로드는 시작되지 않습니다.",
+    "interrupted": {
+      "wrapper": "대기열 일시정지: 다운로드 서비스가 작동을 멈췄습니다",
+      "apple": "대기열 일시정지: Apple Music에 연결할 수 없습니다"
+    },
+    "failedCount": "{{count}}개 실패",
+    "waitingCount": "{{count}}개가 순서대로 대기 중",
+    "retryFailed": "실패 항목 재시도 후 재개"
   },
   "cloudLibrary": {
     "albumsLower": "앨범",
@@ -677,8 +707,6 @@
     "notOnAppleMusic": "{{count}}개는 Apple Music에 없음",
     "syncedAt": "{{time}} 동기화됨",
     "waitingFirstSync": "첫 동기화 대기 중",
-    "tracksDownloading_one": "트랙 {{count}}개 다운로드 중…",
-    "tracksDownloading_other": "트랙 {{count}}개 다운로드 중…",
     "syncNow": "지금 동기화",
     "unfollow": "언팔로우",
     "complete": "완료",
@@ -691,7 +719,25 @@
     "relativeSecondsAgo": "{{count}}초 전",
     "relativeMinutesAgo": "{{count}}분 전",
     "relativeHoursAgo": "{{count}}시간 전",
-    "relativeDaysAgo": "{{count}}일 전"
+    "relativeDaysAgo": "{{count}}일 전",
+    "viewCards": "카드",
+    "viewList": "목록",
+    "missingOnly": "누락 있는 항목만",
+    "nothingMissing": "트랙이 누락된 플레이리스트가 없습니다.",
+    "selectAll": "모두 선택 ({{count}})",
+    "selectedCount": "{{count}}개 선택됨",
+    "selectPlaylist": "{{name}} 선택",
+    "inQueue": "대기열에 {{count}}개",
+    "bulkCounting": "누락된 트랙을 세는 중…",
+    "bulkDownloadTitle_one": "누락된 트랙 {{count}}개를 다운로드할까요?",
+    "bulkDownloadTitle_other": "누락된 트랙 {{count}}개를 다운로드할까요?",
+    "bulkDownloadBody": "플레이리스트 {{count}}개에서 가져옵니다. 여러 목록에 있는 트랙은 한 번만 다운로드되고, 이후 추가되는 트랙은 계속 자동으로 다운로드됩니다.",
+    "bulkAlreadyQueued": "{{count}}개는 이미 대기열에 있습니다.",
+    "bulkNotSynced": "플레이리스트 {{count}}개는 아직 완전히 동기화되지 않아 일부 트랙이 빠져 있습니다.",
+    "futureOnly": "이후 추가분만",
+    "futureOnlyTitle": "플레이리스트 {{count}}개에서 이후 추가분만 다운로드할까요?",
+    "futureOnlyBody": "지금 목록에 있는 트랙은 대기열을 기다리는 누락 트랙까지 그대로 둡니다. 이미 대기열에 있는 다운로드는 완료됩니다.",
+    "futureOnlyDone": "이제 플레이리스트 {{count}}개는 이후 추가분만 다운로드합니다."
   },
   "search": {
     "searchFailed": "검색 실패",
