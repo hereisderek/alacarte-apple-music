@@ -88,6 +88,7 @@ await ensureConfigDir(config)
 loadSecretsAtBoot(config)
 await writeSettings({ language: 'en', quality: 'flac' })
 const { appleGateway } = await import('../lib/appleGateway.mjs')
+const { clearAlbumLookupCache } = await import('../lib/appleApi.mjs')
 appleGateway.configure({ enabled: false })
 const { __test__, enqueueUpgrades, setQueuePaused } = await import('../lib/queue.mjs')
 const { invalidateLibraryCache, scanLibrary } = await import('../lib/libraryIndex.mjs')
@@ -197,9 +198,11 @@ test('the old file stays when the download is cut short', async () => {
 test('nothing is downloaded for a track without a lossless version or on another album', async () => {
   await put(inAlbum('01. Song.m4a'), 'aac', own)
   const before = await fsp.readFile(inAlbum('01. Song.m4a'))
+  clearAlbumLookupCache() // fork: getAlbum keeps answers for a few minutes
   song.audioTraits = ['lossy-stereo']
   await assertKept(inAlbum('01. Song.m4a'), before, await upgrade(), /no lossless version/)
   resetSong()
+  clearAlbumLookupCache()
   song.albumName = 'Greatest Hits'
   await assertKept(inAlbum('01. Song.m4a'), before, await upgrade(), /not found/i)
   assert.deepEqual(await downloads(), [])

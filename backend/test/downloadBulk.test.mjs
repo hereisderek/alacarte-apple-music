@@ -107,6 +107,7 @@ const { downloadRouter } = await import('../routes/download.mjs')
 const { setQueuePaused, cancelAllJobs, __test__ } = await import('../lib/queue.mjs')
 const { state } = __test__
 const { appleGateway } = await import('../lib/appleGateway.mjs')
+const { clearAlbumLookupCache } = await import('../lib/appleApi.mjs')
 appleGateway.configure({ enabled: false })
 setQueuePaused(true)
 test.after(() => {
@@ -191,6 +192,7 @@ test('an album Apple could not be asked about keeps its lookup for a retry', asy
   await fsp.rm(path.join(music, 'Bulk Band', 'Fresh LP'), { recursive: true })
   invalidateLibraryCache()
   state.jobs.clear()
+  clearAlbumLookupCache() // fork: getAlbum keeps answers for a few minutes
   down = true
   await postBulk({ albums: [picked('new2', 'Fresh LP')], quality: 'flac' })
   const failed = await run('new2')

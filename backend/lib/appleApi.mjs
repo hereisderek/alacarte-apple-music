@@ -1,8 +1,5 @@
-<<<<<<< HEAD
 import https from 'node:https'
-=======
 import { isMissingCatalogResource } from './appleErrors.mjs'
->>>>>>> upstream/main
 import { getBearerToken, invalidateBearerCache } from './appleToken.mjs'
 import { AppleRateLimitedError, appleGateway, currentLane } from './appleGateway.mjs'
 
@@ -245,6 +242,7 @@ export async function getAlbumsByUpc({ storefront, upcs, language = 'en-US', inc
 const ALBUM_CACHE_TTL_MS = 10 * 60 * 1000
 const ALBUM_CACHE_MAX = 200
 const albumCache = new Map()
+export const clearAlbumLookupCache = () => albumCache.clear()
 
 export async function getAlbum({ storefront, id, language = 'en-US', fresh = false }) {
   const key = `${storefront}|${id}|${language}`
