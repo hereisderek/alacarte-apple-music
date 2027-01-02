@@ -10,6 +10,7 @@ export type Album = {
   year?: string | null
   trackCount?: number
   isSingle?: boolean
+  isCompilation?: boolean
   contentRating?: string
   artworkTemplate: string | null
   artworkColor?: string | null
@@ -34,6 +35,7 @@ export type Song = {
   albumName?: string
   albumId?: string | null
   durationMs?: number
+  releaseDate?: string | null
   artworkTemplate: string | null
   isrc?: string | null
 }
@@ -67,6 +69,7 @@ export type PlaylistTrack = {
   artistName: string
   artistId?: string | null
   albumName?: string
+  releaseDate?: string | null
   artworkTemplate?: string | null
   hasLossless?: boolean
   hasHiRes?: boolean
@@ -145,7 +148,9 @@ export type Job = {
   followedPlaylistId?: string | null
   playlistId?: string | null
   libraryPlaylistId?: string | null
+  // a song's own title when it is a song
   albumTitle: string
+  albumName?: string | null
   artist: string
   artistId?: string | null
   artworkUrl?: string
@@ -162,6 +167,8 @@ export type Job = {
   queueSeq?: number
   unavailable?: boolean
   partial?: boolean
+  // asked for by octo-fiesta, not from here
+  forOcto?: boolean
 }
 
 export type QualityPreference = 'flac' | 'alac' | 'atmos' | 'aac'
@@ -355,6 +362,8 @@ export type LibraryUpgrade = {
 
 export type UpgradeCheck = {
   running: boolean
+  // started on its own, for a few new files
+  auto: boolean
   checked: number
   total: number
   failed: number
@@ -443,6 +452,8 @@ export type CloudLibrarySong = {
 
 export type CloudLibraryKind = 'albums' | 'playlists' | 'songs'
 
+export type CloudLibrarySort = { key: string; dir: 'up' | 'down' }
+
 export type CloudLibraryHealth = {
   available: boolean
   storefront?: string
@@ -452,8 +463,20 @@ export type CloudLibraryHealth = {
 
 export type CloudLibraryPage<T> = {
   items: T[]
+  // Where the items belong. 0 when the list changed and everything before them is replaced.
+  offset: number
   next: number | null
   total: number | null
+  // What these items were cut from; the next page is asked for with it.
+  list: string
+}
+
+export type CloudLibraryQuery = {
+  offset?: number
+  limit?: number
+  list?: string | null
+  sort?: CloudLibrarySort
+  refresh?: boolean
 }
 
 export type CloudDownloadAllResult = {
@@ -701,6 +724,32 @@ export type WrapperLoginStatus =
       }
     }
 
+async function cloudLibraryPage<T>(
+  kind: CloudLibraryKind,
+  { offset = 0, limit = 100, list, sort, refresh }: CloudLibraryQuery = {},
+): Promise<CloudLibraryPage<T>> {
+  const params = new URLSearchParams({ offset: String(offset), limit: String(limit) })
+  if (list) params.set('list', list)
+  if (refresh) params.set('refresh', '1')
+  if (sort) {
+    params.set('sort', sort.key)
+    params.set('dir', sort.dir)
+  }
+  for (;;) {
+    const page = await http<CloudLibraryPage<T> | { pending: true; list: string }>(
+      `/api/cloud-library/${kind}?${params.toString()}`,
+    )
+    if (!('pending' in page)) return page
+    // The server is still reading a long list from Apple: wait on for the same one.
+    if (!params.has('list')) params.set('list', page.list)
+    params.delete('refresh')
+  }
+}
+
+/** The cover of a downloaded album's folder or of one track. */
+export const libraryCoverUrl = (item: { relPath: string; addedAt?: number }, size: 100 | 300 = 100) =>
+  `/api/library/cover?${new URLSearchParams({ path: item.relPath, size: String(size), v: String(Math.round(item.addedAt || 0)) })}`
+
 export const api = {
   authState: () => http<AuthState>('/api/auth/state'),
   authSetup: (username: string, password: string) =>
@@ -810,6 +859,8 @@ export const api = {
       artist: Artist
       albums: Album[]
       storefront: string
+      // some later pages of the discography did not load
+      partial?: boolean
     }>(`/api/artist/${encodeURIComponent(id)}`),
   curator: (id: string, storefront?: string | null) =>
     http<{ curator: BrowseHeader; playlists: Playlist[]; storefront: string }>(
@@ -832,6 +883,7 @@ export const api = {
       `/api/playlist/library/${encodeURIComponent(libraryId)}`,
     ),
   following: () => http<{ artists: FollowedArtist[] }>('/api/following'),
+  followedReleases: () => http<{ albums: Album[] }>('/api/following/releases'),
   followedArtist: (id: string) =>
     http<{ artist: FollowedArtist | null }>(
       `/api/following/${encodeURIComponent(id)}`,
@@ -1002,11 +1054,7 @@ export const api = {
   },
   libraryUpgrades: () =>
     http<{ groups: LibraryUpgrade[]; check: UpgradeCheck; quality: 'flac' | 'alac' }>('/api/library/upgrades'),
-  startUpgradeCheck: (again: boolean) =>
-    http<UpgradeCheck>('/api/library/upgrades/check', {
-      method: 'POST',
-      body: JSON.stringify({ again }),
-    }),
+  startUpgradeCheck: () => http<UpgradeCheck>('/api/library/upgrades/check', { method: 'POST' }),
   stopUpgradeCheck: () => http<UpgradeCheck>('/api/library/upgrades/check/stop', { method: 'POST' }),
   startLibraryUpgrades: (ids: string[]) =>
     http<{ queued: number }>('/api/library/upgrades', {
@@ -1098,18 +1146,9 @@ export const api = {
     }),
   cloudLibraryHealth: () =>
     http<CloudLibraryHealth>('/api/cloud-library/health'),
-  cloudLibraryAlbums: (offset = 0, limit = 100, refresh = false) =>
-    http<CloudLibraryPage<CloudLibraryAlbum>>(
-      `/api/cloud-library/albums?offset=${offset}&limit=${limit}${refresh ? '&refresh=1' : ''}`,
-    ),
-  cloudLibraryPlaylists: (offset = 0, limit = 100, refresh = false) =>
-    http<CloudLibraryPage<CloudLibraryPlaylist>>(
-      `/api/cloud-library/playlists?offset=${offset}&limit=${limit}${refresh ? '&refresh=1' : ''}`,
-    ),
-  cloudLibrarySongs: (offset = 0, limit = 100, refresh = false) =>
-    http<CloudLibraryPage<CloudLibrarySong>>(
-      `/api/cloud-library/songs?offset=${offset}&limit=${limit}${refresh ? '&refresh=1' : ''}`,
-    ),
+  cloudLibraryAlbums: (query?: CloudLibraryQuery) => cloudLibraryPage<CloudLibraryAlbum>('albums', query),
+  cloudLibraryPlaylists: (query?: CloudLibraryQuery) => cloudLibraryPage<CloudLibraryPlaylist>('playlists', query),
+  cloudLibrarySongs: (query?: CloudLibraryQuery) => cloudLibraryPage<CloudLibrarySong>('songs', query),
   cloudLibraryDownloadAll: (kind: CloudLibraryKind, quality?: QualityPreference) =>
     http<CloudDownloadAllResult>('/api/cloud-library/download-all', {
       method: 'POST',

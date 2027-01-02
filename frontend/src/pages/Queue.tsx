@@ -1,119 +1,174 @@
-import { useEffect, useState } from 'react'
-import { Reorder, useDragControls } from 'framer-motion'
-import { Drag as GripVertical, Pause, Play } from 'iconoir-react'
+import { useMemo, useState } from 'react'
+import { Download, MusicNote, Pause, Playlist, Refresh, XmarkCircle } from 'iconoir-react'
 import { useTranslation } from 'react-i18next'
 
-import { api, type Job } from '../api/client'
+import { api } from '../api/client'
 import { useQueue } from '../hooks/useQueue'
-import { QueueItem } from '../components/QueueItem'
-import { Card } from '../components/Card'
+import { useRetry } from '../hooks/useRetry'
+import { formatRelativeTime, stripYear } from '../lib/format'
+import { canRetry, groupJobs, groupName, isCancelled, wentWrong, type JobGroup } from '../lib/jobs'
 import { Button } from '../components/Button'
+import { Empty } from '../components/Empty'
+import { ListRow, Picture } from '../components/ListRow'
+import { Messages } from '../components/Messages'
+import { Modal } from '../components/Modal'
+import { PageAction } from '../components/PageAction'
+import { PageTitle } from '../components/PageTitle'
+import { QueueItem } from '../components/QueueItem'
+import { QueuedJobs } from '../components/QueuedJobs'
+import { QueuePausedNotice } from '../components/QueuePausedNotice'
+import { ResolvedMediaLink } from '../components/ResolvedMediaLink'
+import { Sketch } from '../components/Sketch'
 
-function QueuedRow({ job, isFirst, onMoveTop, onDragEnd }: {
-  job: Job
-  isFirst: boolean
-  onMoveTop: () => void
-  onDragEnd: () => void
-}) {
-  const { t } = useTranslation()
-  const controls = useDragControls()
-  return (
-    <Reorder.Item value={job.id} dragListener={false} dragControls={controls} onDragEnd={onDragEnd} className="bg-surface">
-      <QueueItem
-        job={job}
-        onMoveTop={isFirst ? undefined : onMoveTop}
-        dragHandle={
-          <button
-            type="button"
-            aria-label={t('queueItem.dragToReorder')}
-            onPointerDown={(e) => controls.start(e)}
-            className="shrink-0 h-10 w-6 flex items-center justify-center text-quiet hover:text-white/70 cursor-grab active:cursor-grabbing touch-none"
-          >
-            <GripVertical className="h-4 w-4" />
-          </button>
-        }
-      />
-    </Reorder.Item>
-  )
-}
+const HISTORY_SHOWN = 60
 
 export function QueuePage() {
   const { t } = useTranslation()
-  const { active, recent, paused } = useQueue()
+  const { active, recent, loading, backfill, paused } = useQueue()
+  const { retry, busy, error, dismiss } = useRetry()
   const running = active.filter((j) => j.status === 'running')
   const queued = active.filter((j) => j.status === 'queued')
-  const byId = new Map(queued.map((j) => [j.id, j]))
+  const pending = active.length + backfill.waiting
+  const history = useMemo(() => groupJobs(recent.filter((job) => !isCancelled(job))).slice(0, HISTORY_SHOWN), [recent])
+  const [confirmAbortAll, setConfirmAbortAll] = useState(false)
+  const [abortingAll, setAbortingAll] = useState(false)
 
-  // Local order while dragging; snaps back to the server order otherwise.
-  const serverOrder = queued.map((j) => j.id).join('\n')
-  const [order, setOrder] = useState<string[]>(queued.map((j) => j.id))
-  useEffect(() => {
-    setOrder(serverOrder ? serverOrder.split('\n') : [])
-  }, [serverOrder])
-
-  const commit = (ids: string[]) => {
-    setOrder(ids)
-    api.reorderQueue(ids).catch(() => setOrder(serverOrder ? serverOrder.split('\n') : []))
-  }
-
-  const togglePause = () => {
-    ;(paused ? api.resumeQueue() : api.pauseQueue()).catch(() => {})
+  const abortAll = async () => {
+    setAbortingAll(true)
+    try {
+      await api.cancelAll()
+      setConfirmAbortAll(false)
+    } catch {
+      // The dialog stays, so it can be pressed again.
+    } finally {
+      setAbortingAll(false)
+    }
   }
 
   return (
-    <div className="flex w-full flex-col gap-[var(--gap-section)]">
-      <section>
-        <div className="mb-[var(--gap-row)] flex items-center justify-between gap-3">
-          <h2 className="section-title !mb-0">
-            {t('queue.activeCount', { count: active.length })}
-          </h2>
-          <Button variant="ghost" onClick={togglePause}>
-            {paused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
-            {paused ? t('queue.resume') : t('queue.pause')}
-          </Button>
-        </div>
-        {paused && (
-          <Card className="mb-2 p-4 text-sm text-amber-500">{t('queue.pausedNotice')}</Card>
-        )}
-        {active.length === 0 ? (
-          <p className="px-2 py-2 text-[15px] text-quiet">{t('queue.nothingActive')}</p>
-        ) : (
-          <div className="rows">
-            {running.map((j) => (
-              <QueueItem key={j.id} job={j} />
-            ))}
-            <Reorder.Group axis="y" values={order} onReorder={setOrder} className="rows">
-              {order
-                .filter((id) => byId.has(id))
-                .map((id, i) => (
-                  <QueuedRow
-                    key={id}
-                    job={byId.get(id)!}
-                    isFirst={i === 0}
-                    onMoveTop={() => commit([id, ...order.filter((x) => x !== id)])}
-                    onDragEnd={() => commit(order)}
-                  />
+    <div className="list-page">
+      <Messages of={[error && { key: 'error', text: error, onDismiss: dismiss, bad: true }]} />
+      <PageTitle
+        aside={
+          pending > 0 && (
+            <>
+              {/* Once paused, the notice under the title has the way to go on. */}
+              {!paused && (
+                <PageAction icon={Pause} label={t('queue.pause')} onClick={() => void api.pauseQueue().catch(() => {})} />
+              )}
+              <PageAction icon={XmarkCircle} label={t('home.abortAll')} onClick={() => setConfirmAbortAll(true)} />
+            </>
+          )
+        }
+      >
+        {t('queue.title')}
+      </PageTitle>
+
+      {loading ? (
+        <Sketch kind="rows" />
+      ) : pending === 0 && history.length === 0 && !paused ? (
+        <Empty icon={Download} title={t('home.noActiveDownloads')} body={t('home.noRecentDownloads')} />
+      ) : (
+        <>
+          <QueuePausedNotice />
+          {pending > 0 && (
+            <section>
+              <div className="rows">
+                {running.map((j) => (
+                  <QueueItem key={j.id} job={j} />
                 ))}
-            </Reorder.Group>
-          </div>
-        )}
-      </section>
-      <section>
-        <h2 className="section-title">
-          {t('queue.historyCount', { count: recent.length })}
-        </h2>
-        {recent.length === 0 ? (
-          <p className="px-2 py-2 text-[15px] text-quiet">
-            {t('queue.noCompletedDownloads')}
-          </p>
-        ) : (
-          <div className="rows">
-            {recent.slice(0, 50).map((j) => (
-              <QueueItem key={j.id} job={j} />
-            ))}
-          </div>
-        )}
-      </section>
+              </div>
+              <QueuedJobs jobs={queued} />
+              {backfill.waiting > 0 && (
+                <p className="py-2 text-[13px] text-quiet">{t('home.backfillWaiting', { count: backfill.waiting })}</p>
+              )}
+            </section>
+          )}
+          {history.length > 0 && (
+            <section>
+              <h2 className="section-title">{t('queue.history')}</h2>
+              <div className="rows">
+                {history.map((group) => (
+                  <HistoryRow key={group.key} group={group} busy={busy} onRetry={retry} />
+                ))}
+              </div>
+            </section>
+          )}
+        </>
+      )}
+
+      <Modal
+        open={confirmAbortAll}
+        onClose={() => {
+          if (!abortingAll) setConfirmAbortAll(false)
+        }}
+        title={t('home.abortConfirmTitle', { count: pending })}
+        actions={
+          <>
+            <Button onClick={() => setConfirmAbortAll(false)} disabled={abortingAll}>
+              {t('home.cancel')}
+            </Button>
+            <Button onClick={abortAll} disabled={abortingAll || pending === 0}>
+              {abortingAll ? t('home.aborting') : t('home.abortAll')}
+            </Button>
+          </>
+        }
+      >
+        <p>{t('home.abortConfirmBody')}</p>
+      </Modal>
     </div>
+  )
+}
+
+// An album once, however many of its tracks came one by one.
+function HistoryRow({ group, busy, onRetry }: {
+  group: JobGroup
+  busy: boolean
+  onRetry: (jobs: JobGroup['jobs']) => void
+}) {
+  const { t } = useTranslation()
+  const { jobs } = group
+  const [job] = jobs
+  const name = groupName(group)
+  const failed = jobs.filter((j) => j.status === 'failed' && !j.unavailable)
+  const again = jobs.filter(canRetry)
+  const playlist = job.kind === 'playlist'
+  const wrong = jobs.find(wentWrong)
+  const what = failed.length
+    ? failed[0].error || failed[0].message
+    : jobs.length > 1
+      ? t('library.tracks', { count: jobs.length })
+      : job.message
+  const link = { kind: 'album', artistId: job.artistId, artistName: job.artist, albumId: job.albumId, albumName: name } as const
+  return (
+    <ListRow
+      art={
+        <span className="row-art plate">
+          <Picture src={job.artworkUrl} fallback={playlist ? <Playlist /> : <MusicNote />} />
+        </span>
+      }
+      title={playlist ? name : <ResolvedMediaLink {...link}>{stripYear(name)}</ResolvedMediaLink>}
+      by={job.artist}
+      more={
+        <>
+          <span className={failed.length ? 'text-rose-500' : wrong ? 'text-amber-500' : undefined}>{what}</span>
+          {` · ${formatRelativeTime(job.updatedAt)}`}
+        </>
+      }
+      end={
+        again.length > 0 && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onRetry(again)}
+            aria-label={t('home.tryAgain')}
+            data-hint=""
+            className="glyph row-tool shown"
+          >
+            <Refresh />
+          </button>
+        )
+      }
+    />
   )
 }

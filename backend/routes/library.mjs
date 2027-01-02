@@ -26,9 +26,11 @@ import {
   scanLibraryOnce,
   stripTrailingYear,
 } from '../lib/libraryIndex.mjs'
+import { COVER_SIZES, libraryCover } from '../lib/libraryCovers.mjs'
 import { triggerNavidromeScan } from '../lib/navidromeApi.mjs'
 import { activeUpgradeIds, enqueueUpgrades, upgradeQuality } from '../lib/queue.mjs'
 import {
+  autoCheckUpgrades,
   checkedUpgradeGroups,
   startUpgradeCheck,
   stopUpgradeCheck,
@@ -246,11 +248,13 @@ libraryRouter.post('/presence', async (req, res) => {
 })
 
 // The lossy files of the library and how many of them Apple Music is known to
-// have in lossless.
+// have in lossless. Asking also starts the check of new ones.
 libraryRouter.get('/upgrades', async (_req, res) => {
   try {
     const active = activeUpgradeIds()
-    const groups = (await checkedUpgradeGroups()).map(({ files, upgradeable, unchecked, ...group }) => ({
+    const checked = await checkedUpgradeGroups()
+    autoCheckUpgrades(checked)
+    const groups = checked.map(({ files, upgradeable, unchecked, ...group }) => ({
       ...group,
       trackCount: files.length,
       upgradeable: upgradeable.length,
@@ -263,9 +267,9 @@ libraryRouter.get('/upgrades', async (_req, res) => {
   }
 })
 
-libraryRouter.post('/upgrades/check', async (req, res) => {
+libraryRouter.post('/upgrades/check', async (_req, res) => {
   try {
-    res.status(202).json(await startUpgradeCheck({ again: req.body?.again === true }))
+    res.status(202).json(await startUpgradeCheck())
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -411,6 +415,23 @@ libraryRouter.delete('/album', async (req, res) => {
       return res.status(400).json({ error: 'invalid path' })
     }
     return res.status(500).json({ error: err.message })
+  }
+})
+
+libraryRouter.get('/cover', async (req, res) => {
+  try {
+    const relPath = String(req.query.path || '')
+    const size = Number(req.query.size || COVER_SIZES[0])
+    if (!relParts(relPath).length || !COVER_SIZES.includes(size)) return res.status(400).end()
+    const cover = await libraryCover(resolveUnderMusicRoot(relPath), size)
+    // Asked again on the next day, or on a reload for one that changed.
+    res.set('Cache-Control', 'private, max-age=86400')
+    if (!cover) return res.status(404).end()
+    res.set('ETag', `"${cover.key}"`)
+    if (req.fresh) return res.status(304).end()
+    res.type('jpg').send(cover.data)
+  } catch (err) {
+    res.status(err.message === 'out of music root' ? 400 : 500).end()
   }
 })
 

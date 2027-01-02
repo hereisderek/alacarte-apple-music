@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentType } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType } from 'react'
 import { Route, Routes, useLocation } from 'react-router-dom'
 import { AnimatePresence } from 'framer-motion'
 import { useTranslation } from 'react-i18next'
@@ -13,8 +13,11 @@ import { LibraryPresenceProvider } from './hooks/useLibraryPresence'
 import { QueueProvider } from './hooks/useQueue'
 import { applyUiLanguage } from './i18n'
 import { routeLoaders } from './lib/prefetch'
+import { startHints } from './lib/hints'
 import { setLook } from './lib/seasons'
+import { cx } from './lib/cx'
 import { Dots } from './components/Dots'
+import { Sketch } from './components/Sketch'
 import { api, type AuthState, setUnauthorizedHandler } from './api/client'
 
 const RELOADED_KEY = 'alacarte.chunkReload'
@@ -35,6 +38,7 @@ function lazyPage(load: () => Promise<ComponentType>) {
   })
 }
 
+const QueuePage = lazyPage(() => routeLoaders.queue().then((m) => m.QueuePage))
 const SearchPage = lazyPage(() => routeLoaders.search().then((m) => m.SearchPage))
 const LibraryPage = lazyPage(() => routeLoaders.library().then((m) => m.LibraryPage))
 const AlbumPage = lazyPage(() => routeLoaders.album().then((m) => m.AlbumPage))
@@ -52,6 +56,8 @@ const CloudLibraryPage = lazyPage(() => routeLoaders.cloudLibrary().then((m) => 
 let initialAuthPromise: Promise<AuthState> | null = api.authState()
 // App awaits this and shows the error; until it mounts nobody else does.
 initialAuthPromise.catch(() => {})
+
+startHints()
 
 type AuthLimits = {
   minPasswordLength: number
@@ -169,11 +175,21 @@ export default function App() {
   )
 }
 
-const routeFallback = (
-  <div className="flex justify-center py-16">
-    <Dots />
-  </div>
-)
+// While a page's own file loads: a title and a list, standing where they will.
+function RouteFallback({ wide }: { wide: boolean }) {
+  return (
+    <div className={cx('sketch', wide && 'list-page')}>
+      <div className={cx('page-head', wide && 'with-tabs')}>
+        <span className="line h-10 w-48 text-[31px] md:h-[52px]">
+          <i className="p w-full" />
+        </span>
+      </div>
+      <div className={wide ? 'mt-[86px] md:mt-[87px]' : 'mt-5'}>
+        <Sketch kind={wide ? 'grid' : 'rows'} />
+      </div>
+    </div>
+  )
+}
 
 function AuthedApp() {
   const { health, loading } = useHealth()
@@ -194,9 +210,11 @@ function AuthedApp() {
   }, [settings?.season, settings?.appearance])
 
   const detail = DETAIL.test(location.pathname)
+  const wide = WIDE.test(location.pathname)
 
-  // The bar is centred over the page's column, which a classic scrollbar narrows: half its width.
-  useEffect(() => {
+  // The bar is centred over the page's column, which a classic scrollbar narrows: half its width. Known
+  // before the first paint, so the bar never moves.
+  useLayoutEffect(() => {
     const main = mainRef.current
     if (!main) return
     const measure = () =>
@@ -217,15 +235,17 @@ function AuthedApp() {
       <TopBar health={health} loading={loading} />
 
       {/* The page scrolls inside here, under the chrome, as nori's does: the document itself never scrolls,
-          so a phone's toolbars stay put and the dock never moves. The column is the top bar's width. */}
+          so a phone's toolbars stay put and the dock never moves. */}
       <main ref={mainRef} id="main" className="fixed inset-0 isolate overflow-y-auto overscroll-contain">
-        <div className="mx-auto w-full max-w-[calc(var(--column)+2*var(--gutter))] px-[var(--gutter)] pt-[var(--top-h)] pb-[calc(140px+env(safe-area-inset-bottom))] md:pb-12">
+        <div className={cx('page', wide && 'wide')}>
           {detail && <BackButton mobile />}
-          <Suspense fallback={routeFallback}>
+          <Suspense fallback={<RouteFallback wide={wide} />}>
             {/* Keyed so that going from one album or artist to the next starts a new page; without it the last
-                one's errors, banners and follow state stay on screen. */}
-            <Routes location={location} key={location.pathname}>
+                one's errors, banners and follow state stay on screen. Settings is one page, so what is being
+                typed stays when the category changes. */}
+            <Routes location={location} key={location.pathname.replace(/^\/settings\/.*/, '/settings')}>
               <Route path="/" element={<PageWrapper><HomePage /></PageWrapper>} />
+              <Route path="/queue" element={<PageWrapper><QueuePage /></PageWrapper>} />
               <Route path="/search" element={<PageWrapper><SearchPage /></PageWrapper>} />
               <Route path="/library" element={<PageWrapper><LibraryPage /></PageWrapper>} />
               <Route path="/following" element={<PageWrapper><FollowingPage /></PageWrapper>} />
@@ -238,7 +258,7 @@ function AuthedApp() {
               <Route path="/playlist/library/:libraryId" element={<PageWrapper><PlaylistPage /></PageWrapper>} />
               <Route path="/playlist/:id" element={<PageWrapper><PlaylistPage /></PageWrapper>} />
               <Route path="/status" element={<PageWrapper><StatusPage /></PageWrapper>} />
-              <Route path="/settings" element={<PageWrapper><SettingsPage /></PageWrapper>} />
+              <Route path="/settings/:category?" element={<PageWrapper><SettingsPage /></PageWrapper>} />
             </Routes>
           </Suspense>
         </div>
@@ -248,4 +268,7 @@ function AuthedApp() {
 }
 
 /** Pages reached from another one, which offer a way back; the sections in the chrome do not. */
-const DETAIL = /^\/(album|artist|playlist|curator|label)\//
+const DETAIL = /^\/((album|artist|playlist|curator|label)\/|queue\/?$)/
+
+/** Lists of covers and rows, which take the whole window; the rest stand in the top bar's column. */
+const WIDE = /^\/(queue|search|library|cloud-library|imports|following)?\/?$/

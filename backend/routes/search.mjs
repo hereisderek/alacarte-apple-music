@@ -18,6 +18,7 @@ import { readSettings } from '../lib/settingsStore.mjs'
 import { rememberArtistNames } from '../lib/artistIdCache.mjs'
 import { isMissingCatalogResource, sendAppleError } from '../lib/appleErrors.mjs'
 import { filterAlbumsByRating } from '../lib/contentRatingFilter.mjs'
+import { plainText } from '../lib/plainText.mjs'
 
 export const searchRouter = express.Router()
 
@@ -70,6 +71,7 @@ function mapSong(x, resolveArtistId) {
     albumName: x.attributes?.albumName,
     albumId,
     durationMs: x.attributes?.durationInMillis,
+    releaseDate: x.attributes?.releaseDate || null,
     artworkTemplate: x.attributes?.artwork?.url || null,
     artworkColor: x.attributes?.artwork?.bgColor || null,
     url: songUrl,
@@ -87,7 +89,7 @@ function mapPlaylist(x) {
     artworkTemplate: x.attributes?.artwork?.url || null,
     artworkColor: x.attributes?.artwork?.bgColor || null,
     url: x.attributes?.url,
-    description: x.attributes?.description?.standard || '',
+    description: plainText(x.attributes?.description?.standard),
   }
 }
 
@@ -223,6 +225,8 @@ searchRouter.get('/', async (req, res) => {
       name: x.attributes?.name,
       genreNames: x.attributes?.genreNames || [],
       url: x.attributes?.url,
+      artworkTemplate: x.attributes?.artwork?.url || null,
+      artworkColor: x.attributes?.artwork?.bgColor || null,
     }))
 
     rememberArtistNames(storefront, artists)
